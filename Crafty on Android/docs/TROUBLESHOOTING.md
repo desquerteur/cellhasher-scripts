@@ -45,8 +45,16 @@ status.
 
 Run `crafty-android start` and inspect its result. Use **HTTPS** and the
 configured panel port. On the phone, try `https://127.0.0.1:8443`. On another
-LAN device, use the phone's current IP; check Wi-Fi client isolation or VPN
-settings if local access works but LAN access fails.
+LAN device, use the address from `crafty-android urls`.
+
+If local access works but LAN access fails, run `crafty-android doctor`:
+
+| Doctor result | Cause and fix |
+| --- | --- |
+| `FAIL ... does not answer from the phone itself` | Termux lost network access: set Termux to **Unrestricted** battery use (Doze blocks optimized apps except on loopback), keep its notification active, then `crafty-android restart`. Over ADB: rerun the installer with `--android-tuning yes`. |
+| `No LAN IPv4 address` | Wi-Fi is off or the phone uses mobile data only. Join the same Wi-Fi as the other device. |
+| All `OK`, other device still fails | Router isolates clients (guest Wi-Fi, AP/client isolation) or the other device is on another network/VPN. Use the main network or disable isolation. |
+| `Port ... is not listening on all interfaces` | Crafty's `https_port` or a reverse proxy changed; rerun the installer with the intended `--port`. |
 
 For PC access over an authorized USB debugging connection:
 
@@ -100,8 +108,10 @@ connections. Configure remote access separately from the installer.
 
 For boot failures, confirm matching Termux/Termux:Boot signatures, open the Boot
 app once, enable `crafty-android boot on`, unlock the phone after reboot, and
-inspect `~/cellhasher-crafty/logs/boot.log`. Check Android background and battery
-settings. A saved hook alone does not confirm the receiver ran.
+inspect `~/cellhasher-crafty/logs/boot.log` (each boot writes a timestamped
+`=== boot hook` line). No line after a reboot means Termux:Boot did not run:
+open Termux:Boot once and set it to Unrestricted battery use. Run
+`crafty-android doctor` for the remaining checks.
 
 If Android stops all of Termux, reopen it and run `crafty-android start`.
 If only Minecraft crashes, inspect its console and Crafty's per-server crash

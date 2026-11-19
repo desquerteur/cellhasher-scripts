@@ -60,8 +60,11 @@ crafty-android restart
 
 Save active worlds before the restart. After rebooting at a convenient time,
 unlock Android and verify panel access and Minecraft startup. The boot hook
-waits 15 seconds, then starts the service. Its log is
-`~/cellhasher-crafty/logs/boot.log`.
+takes Termux's wake lock, waits up to 3 minutes for a network address, starts the
+service and retries up to three times. Its log is
+`~/cellhasher-crafty/logs/boot.log`; `crafty-android doctor` checks the hook,
+Termux:Boot and LAN reachability. Installing over ADB sets up Termux:Boot and the
+battery exemptions automatically (see the README).
 
 `crafty-android boot off` removes this project's hook without stopping the
 current service. `crafty-android stop` stops the current service without removing

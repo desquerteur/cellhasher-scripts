@@ -33,7 +33,7 @@ ask() {
     printf '%s' "${answer:-$2}"
 }
 printf '\n=== Crafty on Android | Cellhasher ===\n'
-[[ "$BOOT_CHOICE" != ask ]] || BOOT_CHOICE=$(ask 'Start Crafty on Android boot? yes/no [no]: ' no)
+[[ "$BOOT_CHOICE" != ask ]] || BOOT_CHOICE=$(ask 'Start Crafty on Android boot? yes/no [yes]: ' yes)
 [[ "$POLICY" != ask ]] || POLICY=$(ask 'Java servers at Crafty startup: all/none/keep [keep]: ' keep)
 [[ "$START_NOW" != ask ]] || START_NOW=$(ask 'Start the web panel after installation? yes/no [yes]: ' yes)
 [[ "$PERFORMANCE" != ask ]] || PERFORMANCE=$(ask 'Performance: max (auto heap/all cores) / manual [manual]: ' manual)
@@ -383,6 +383,80 @@ start_supervisor() {
     done
     echo 'runit supervisor did not become ready' >&2; return 1
 }
+lan_ips() {
+    # Addresses other devices use. The UDP connect only selects a route; no
+    # packet is sent. ip(8) adds secondary interfaces such as hotspot/USB/VPN.
+    {
+        python - <<'CELLHASHER_LAN_IPS' 2>/dev/null || true
+import socket
+for target in ("192.0.2.1", "10.255.255.255"):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((target, 9))
+            print(probe.getsockname()[0])
+    except OSError:
+        pass
+CELLHASHER_LAN_IPS
+        ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}' || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v -E '^(127\.|0\.)' | awk '!seen[$0]++' || true
+}
+print_urls() {
+    local port ips ip
+    port=$(cat "$BASE/port")
+    ips=$(lan_ips)
+    printf 'Panel on this phone: https://127.0.0.1:%s\n' "$port"
+    if [[ -n "$ips" ]]; then
+        for ip in $ips; do
+            printf 'Panel on your LAN:   https://%s:%s   Minecraft: %s:25565\n' "$ip" "$port" "$ip"
+        done
+    else
+        echo 'No LAN address found. Connect the phone to Wi-Fi (or hotspot/VPN) to reach it from other devices.'
+    fi
+}
+listening_all() {
+    # Crafty must listen on 0.0.0.0 or :: (all interfaces), not only loopback.
+    local hex
+    printf -v hex '%04X' "$1"
+    awk -v hex="$hex" '$4 == "0A" { split($2, a, ":"); if (a[2] == hex && a[1] ~ /^0+$/) found=1 } END { exit !found }' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+doctor() {
+    local port ips ip problems=0
+    port=$(cat "$BASE/port")
+    echo '--- Crafty on Android: network and boot check ---'
+    if health; then echo 'OK    Panel answers on this phone'; else echo 'FAIL  Panel does not answer on 127.0.0.1. Run: crafty-android start / logs'; problems=1; fi
+    if [[ -r /proc/net/tcp ]]; then
+        if listening_all "$port"; then echo "OK    Port $port listens on all interfaces"; else echo "WARN  Port $port is not listening on all interfaces"; problems=1; fi
+    fi
+    ips=$(lan_ips)
+    if [[ -z "$ips" ]]; then
+        echo 'FAIL  No LAN IPv4 address. Turn on Wi-Fi and join the same network as your PC/console.'; problems=1
+    fi
+    for ip in $ips; do
+        if curl --noproxy '*' --silent --fail --insecure --max-time 5 "https://$ip:$port/login" >/dev/null; then
+            echo "OK    https://$ip:$port answers (use this URL on other devices)"
+        else
+            echo "FAIL  https://$ip:$port does not answer from the phone itself"; problems=1
+        fi
+    done
+    if [[ -f "$HOME/.termux/boot/30-cellhasher-crafty" ]]; then echo 'OK    Boot hook enabled'; else echo 'WARN  Boot hook disabled. Run: crafty-android boot on'; problems=1; fi
+    if command -v pm >/dev/null 2>&1; then
+        if pm path com.termux.boot 2>/dev/null | grep -q '^package:'; then
+            echo 'OK    Termux:Boot installed (open it once after installing)'
+        else
+            echo 'WARN  Termux:Boot not found. Install it from the SAME source as Termux and open it once.'; problems=1
+        fi
+    fi
+    echo
+    echo 'If another device still cannot connect although the checks above are OK:'
+    echo ' 1. Use https:// (not http://) and accept the self-signed certificate warning.'
+    echo ' 2. Same network: guest Wi-Fi / "AP isolation" / "client isolation" blocks device-to-device traffic.'
+    echo ' 3. Battery: set Termux and Termux:Boot to "Unrestricted" / not optimized. Android blocks network'
+    echo '    for optimized background apps in Doze, while 127.0.0.1 keeps working.'
+    echo ' 4. Keep the Termux notification (wake lock) active; do not swipe Termux away with "Exit".'
+    echo ' 5. Minecraft players connect to PHONE-IP:25565 (the server port set in Crafty).'
+    return "$problems"
+}
 health() {
     local port
     port=$(cat "$BASE/port")
@@ -396,7 +470,8 @@ case "${1:-menu}" in
         sv up "$SERVICE"
         for ((i=0; i<120; i++)); do
             if sv status "$SERVICE" | grep -q '^run:' && health; then
-                printf 'Crafty is ready: https://127.0.0.1:%s\n' "$(cat "$BASE/port")"
+                echo 'Crafty is ready.'
+                print_urls
                 exit 0
             fi
             sleep 2
@@ -418,7 +493,10 @@ case "${1:-menu}" in
         start_supervisor
         sv status "$SERVICE"
         health && echo 'HTTPS panel healthy' || { echo 'HTTPS panel unavailable'; exit 1; }
+        print_urls
         ;;
+    urls) print_urls ;;
+    doctor) doctor ;;
     logs) tail -n 100 -F "$BASE/logs/service/current" ;;
     credentials) "${guest[@]}" /bin/cat /opt/crafty/app/app/config/default-creds.txt ;;
     shell) exec proot-distro login cellhasher-crafty --user crafty ;;
@@ -453,7 +531,7 @@ case "${1:-menu}" in
         esac
         ;;
     menu)
-        printf '\nCrafty on Android\n1) Start\n2) Stop\n3) Restart\n4) Status\n5) Logs\n6) Initial credentials\n7) Enable boot\n8) Disable boot\n9) Server autostart policy\n10) Performance profile\n0) Exit\n'
+        printf '\nCrafty on Android\n1) Start\n2) Stop\n3) Restart\n4) Status\n5) Logs\n6) Initial credentials\n7) Enable boot\n8) Disable boot\n9) Server autostart policy\n10) Performance profile\n11) LAN / boot check (doctor)\n0) Exit\n'
         read -r -p 'Choose: ' choice
         case "$choice" in
             1) exec "$0" start ;; 2) exec "$0" stop ;; 3) exec "$0" restart ;;
@@ -461,25 +539,41 @@ case "${1:-menu}" in
             7) exec "$0" boot on ;; 8) exec "$0" boot off ;;
             9) read -r -p 'all / none / keep: ' policy; exec "$0" server-autostart "$policy" ;;
             10) read -r -p 'max / manual / info: ' profile; exec "$0" performance "$profile" ;;
+            11) exec "$0" doctor ;;
             0) exit 0 ;; *) exit 2 ;;
         esac
         ;;
-    *) echo 'Commands: start stop restart status logs credentials shell boot server-autostart performance' >&2; exit 2 ;;
+    *) echo 'Commands: start stop restart status urls doctor logs credentials shell boot server-autostart performance' >&2; exit 2 ;;
 esac
 CELLHASHER_PAYLOAD_5
 
 cat > "$BASE/payload/boot.sh" <<'CELLHASHER_PAYLOAD_6'
 #!/data/data/com.termux/files/usr/bin/bash
-set -eu
+set -u
 export PREFIX=/data/data/com.termux/files/usr
 export HOME=/data/data/com.termux/files/home
 export PATH="$PREFIX/bin:/system/bin"
 umask 077
 mkdir -p "$HOME/cellhasher-crafty/logs"
 exec >>"$HOME/cellhasher-crafty/logs/boot.log" 2>&1
-# Let Android finish unlocking app storage. An already-running instance is safe.
-sleep 15
-exec "$PREFIX/bin/crafty-android" start
+echo "=== boot hook $(date -u '+%Y-%m-%dT%H:%M:%SZ') ==="
+# Hold Termux's foreground service (CPU and Wi-Fi locks) from the start;
+# without it Android may freeze the service or cut its network in Doze.
+termux-wake-lock || true
+# Let Android finish unlocking storage and joining Wi-Fi. Continue without a
+# LAN address after 3 minutes: the panel still binds to all interfaces.
+for ((i=0; i<36; i++)); do
+    [[ -r "$HOME/cellhasher-crafty/port" ]] && ip -4 -o addr show 2>/dev/null | grep -v ' lo ' | grep -q 'inet ' && break
+    sleep 5
+done
+# An already-running instance is safe; retry if the first start races boot.
+for attempt in 1 2 3; do
+    "$PREFIX/bin/crafty-android" start && exit 0
+    echo "Start attempt $attempt failed; retrying in 30 s"
+    sleep 30
+done
+echo 'Crafty did not start at boot. Run: crafty-android doctor'
+exit 1
 CELLHASHER_PAYLOAD_6
 
 cat > "$BASE/payload/android-runtime.py" <<'CELLHASHER_PAYLOAD_7'
@@ -549,12 +643,14 @@ if [[ "$START_NOW" == yes ]]; then
 else
     printf 'success:installed-not-started\n' > "$BASE/install.status"
 fi
-printf '\nInstalled Crafty. Panel: https://127.0.0.1:%s (or https://PHONE-IP:%s on your LAN).\n' "$PORT" "$PORT"
+printf '\nInstalled Crafty.\n'
+crafty-android urls || true
+echo 'Other device cannot connect? Run: crafty-android doctor'
 echo 'Commands: crafty-android menu | start | stop | restart | status | logs | credentials'
 echo 'Performance: crafty-android performance info | max | manual (applies on next restart)'
 echo 'After first start: crafty-android credentials; change the generated password in the panel.'
 echo 'Create/import a Java server in Crafty, choose the required Java version and accept the Minecraft EULA there.'
 echo 'The all/none autostart policy applies to existing Java servers at the next Crafty startup; keep preserves per-server settings.'
 echo 'For boot: install Termux:Boot from the SAME signing source as Termux and open its launcher once.'
-echo 'Allow background activity and disable battery optimization for Termux and Termux:Boot in Android settings.'
+echo 'Allow background activity and set battery to Unrestricted for Termux and Termux:Boot; otherwise Android blocks LAN access in Doze.'
 echo 'Android may still kill background processes. Keep backups and use modest RAM / view distance.'

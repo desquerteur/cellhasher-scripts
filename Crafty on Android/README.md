@@ -22,7 +22,7 @@ and wait for its first-run bootstrap. Then run:
 ```sh
 pkg update -y
 pkg install -y python curl
-curl --fail --location 'https://raw.githubusercontent.com/EpicNori/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_installer.py' -o crafty_android_installer.py
+curl --fail --location 'https://raw.githubusercontent.com/desquerteur/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_installer.py' -o crafty_android_installer.py
 python crafty_android_installer.py
 ```
 
@@ -36,7 +36,7 @@ python crafty_android_installer.py --boot yes --server-autostart all --performan
 The ready-to-run shell version offers the same choices:
 
 ```sh
-curl --fail --location 'https://raw.githubusercontent.com/EpicNori/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_termux.sh' -o crafty_android_termux.sh
+curl --fail --location 'https://raw.githubusercontent.com/desquerteur/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_termux.sh' -o crafty_android_termux.sh
 bash crafty_android_termux.sh
 ```
 
@@ -62,8 +62,22 @@ One authorized connected device is selected automatically. Multiple devices
 require explicit `--device` arguments or Cellhasher's `devices` selection.
 Each device's result affects the final exit status. Choices are shared across
 selected devices; run separately for different settings. Noninteractive Python
-launches default to `--boot no --server-autostart keep --performance manual --start-now yes` and print
+launches default to `--boot yes --server-autostart keep --performance manual --start-now yes` and print
 those defaults. Noninteractive shell launches require explicit choices.
+
+Over ADB the installer also prepares the phone so Crafty stays reachable on the
+LAN and survives reboots (`--android-tuning yes`, the default; `no` skips it):
+
+- installs **Termux:Boot** from the official GitHub release (SHA-256 verified)
+  when Termux is the GitHub build, and opens it once so the boot receiver is
+  active. Android rejects it if Termux came from F-Droid; then install
+  Termux:Boot from F-Droid yourself. Termux is never replaced.
+- exempts Termux and Termux:Boot from battery optimization, allows them to run
+  in the background and keeps them in the `active` standby bucket.
+- on Android 12+, lifts the phantom-process limit/killer that otherwise kills
+  the Minecraft JVM while Termux is in the background.
+
+At the end it prints the real LAN URL of every phone instead of a placeholder.
 
 If Termux is absent, the launcher downloads a compatible official release APK,
 checks its GitHub-published SHA-256, and installs it. Open Termux once and rerun
@@ -76,7 +90,8 @@ screen input automation, or global Android settings changes are required.
 ## Open Crafty and create the Minecraft server
 
 1. Open **https://127.0.0.1:8443** in the phone's browser. On another device on
-   the same LAN, use **https://PHONE-IP:8443**. Use `--port 9443` during install
+   the same LAN, use the address printed by `crafty-android urls` (for example
+   **https://192.168.1.50:8443**). If it does not open, run `crafty-android doctor`. Use `--port 9443` during install
    if 8443 is occupied. Crafty uses a self-signed certificate initially; verify
    that you are connecting to your own phone before accepting the browser warning.
 2. Run `crafty-android credentials` in Termux to read the generated initial
@@ -103,9 +118,26 @@ to all network interfaces by default. No router ports are forwarded automaticall
 Keep the panel on a trusted LAN/VPN, use a strong password, and manage users
 through Crafty's own permissions.
 
+## LAN access
+
+Crafty listens on all interfaces, so the panel and Minecraft are reachable from
+other devices on the same Wi-Fi. When the panel works on the phone but not from
+another device, it is almost always Android, not Crafty: a battery-optimized
+Termux loses network access in Doze (loopback keeps working), Wi-Fi is off or
+on another network, or the router isolates clients (guest Wi-Fi). Run:
+
+```sh
+crafty-android urls     # LAN URLs for the panel and Minecraft
+crafty-android doctor   # checks local + LAN HTTPS, listening interfaces, boot setup
+```
+
+`doctor` exits non-zero when a check fails and lists the fixes. Set Termux and
+Termux:Boot to **Unrestricted** battery use (the ADB installer does this) and
+keep the Termux notification active.
+
 ## Boot and continuous operation
 
-If boot startup is selected, a dedicated hook is written to
+Boot startup is the default. A dedicated hook is written to
 `~/.termux/boot/30-cellhasher-crafty`. You must install **Termux:Boot from the
 same signing source as Termux** and **open its launcher once**. The installer
 does not silently install a potentially incompatible Boot add-on. Android user
@@ -118,8 +150,10 @@ the app-wide wake lock in place when stopping, so it cannot release a lock used
 by another Termux task. Run `termux-wake-unlock` yourself if no other task needs it.
 
 Termux's **runit** supervisor restarts Crafty if its process exits. The supervisor
-runs outside PRoot; systemd is not used. The boot hook starts the service after
-a short delay. Android force-stop, memory pressure, process limits, thermal
+runs outside PRoot; systemd is not used. The boot hook first takes Termux's wake
+lock (CPU and Wi-Fi), waits up to 3 minutes for storage and a network address,
+then starts the service and retries up to three times; see
+`~/cellhasher-crafty/logs/boot.log`. Android force-stop, memory pressure, process limits, thermal
 shutdown, a reboot before unlock, or battery exhaustion can still interrupt it;
 an unrooted phone cannot guarantee 24/7 availability. Use a suitable power source,
 monitor temperature, and schedule world backups in Crafty. If Android kills the
@@ -145,7 +179,9 @@ crafty-android                 # Management menu
 crafty-android start           # Wait until the local HTTPS panel responds
 crafty-android stop            # Graceful Crafty/Minecraft shutdown; no forced kill
 crafty-android restart
-crafty-android status
+crafty-android status          # Also prints the LAN URLs
+crafty-android urls            # Panel and Minecraft addresses for other devices
+crafty-android doctor          # LAN reachability and boot readiness check
 crafty-android logs            # Follow supervisor output (Ctrl+C to leave)
 crafty-android credentials     # Sensitive: do not paste this output into issue reports
 crafty-android shell           # Linux shell as the non-root Crafty user

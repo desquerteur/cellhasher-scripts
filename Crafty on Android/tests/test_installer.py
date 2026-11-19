@@ -333,5 +333,155 @@ class ShellControlTests(unittest.TestCase):
         self.assertEqual((self.base / "performance").read_text(), "max\n")
 
 
+class LanAndBootTests(unittest.TestCase):
+    """Issue #1: LAN reachability and Android boot startup."""
+
+    def setUp(self):
+        self.bash = os.environ.get("BASH_TEST_BIN") or shutil.which("bash")
+        if not self.bash:
+            self.skipTest("Bash is not available")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.base = self.home / "cellhasher-crafty"
+        self.base.mkdir()
+        (self.base / "port").write_text("8443\n")
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.stub("python", "exit 1")
+        self.stub("ip", "echo '1: lo    inet 127.0.0.1/8 scope host lo'; "
+                        "echo '30: wlan0    inet 192.168.1.50/24 brd 192.168.1.255 scope global wlan0'")
+        self.stub("pm", "echo package:/data/app/com.termux.boot/base.apk")
+        self.env = dict(os.environ, HOME=self.home.as_posix(), PREFIX=(self.home / "prefix").as_posix(),
+                        MSYS_NO_PATHCONV="1")
+        self.env["PATH"] = self.bin.as_posix() + os.pathsep + self.env["PATH"]
+
+    def stub(self, name, body):
+        path = self.bin / name
+        with path.open("w", newline="\n") as handle:
+            handle.write("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+
+    def control(self, *args):
+        return subprocess.run([self.bash, "-s", "--", *args], input=installer.CONTROL,
+                              env=self.env, capture_output=True, text=True, timeout=30)
+
+    def test_urls_show_real_lan_address_not_placeholder(self):
+        result = self.control("urls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("https://192.168.1.50:8443", result.stdout)
+        self.assertIn("192.168.1.50:25565", result.stdout)
+        self.assertNotIn("127.0.0.1:8443   Minecraft", result.stdout)
+
+    def test_urls_without_network_explain_wifi(self):
+        self.stub("ip", "exit 0")
+        result = self.control("urls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("No LAN address", result.stdout)
+
+    def test_doctor_passes_when_lan_url_answers(self):
+        self.stub("curl", "exit 0")
+        boot = self.home / ".termux/boot"
+        boot.mkdir(parents=True)
+        (boot / "30-cellhasher-crafty").write_text(installer.BOOT)
+        result = self.control("doctor")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK    https://192.168.1.50:8443 answers", result.stdout)
+        self.assertIn("OK    Boot hook enabled", result.stdout)
+
+    def test_doctor_reports_unreachable_lan_and_missing_boot(self):
+        self.stub("curl", 'case "$*" in *127.0.0.1*) exit 0 ;; *) exit 7 ;; esac')
+        self.stub("pm", "exit 0")
+        result = self.control("doctor")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL  https://192.168.1.50:8443", result.stdout)
+        self.assertIn("WARN  Boot hook disabled", result.stdout)
+        self.assertIn("WARN  Termux:Boot not found", result.stdout)
+        self.assertIn("Unrestricted", result.stdout)
+
+    def test_boot_hook_holds_wake_lock_and_retries(self):
+        self.assertIn("termux-wake-lock", installer.BOOT)
+        self.assertLess(installer.BOOT.index("termux-wake-lock"), installer.BOOT.index('crafty-android" start'))
+        self.assertIn("for attempt in 1 2 3", installer.BOOT)
+
+    def test_boot_defaults_to_yes(self):
+        from argparse import Namespace
+        args = Namespace(boot=None, server_autostart=None, start_now=None, performance=None,
+                         port=8443, android_tuning=None)
+        with patch.object(installer.sys.stdin, "isatty", return_value=False), \
+             contextlib.redirect_stdout(io.StringIO()):
+            options = installer.choices(args)
+        self.assertEqual(options[options.index("--boot") + 1], "yes")
+        self.assertEqual(args.android_tuning, "yes")
+        self.assertIn("[yes]: ' yes)", installer.INSTALL_HEAD)
+
+
+class ReleaseDownloadTests(unittest.TestCase):
+    def release(self, data, digest=None, names=None):
+        names = names or ["termux-app_v0.118.3+github-debug_arm64-v8a.apk"]
+        base = "https://github.com/termux/termux-app/releases/download/v0.118.3/"
+        assets = [{"name": name, "browser_download_url": base + name, "digest": digest} for name in names]
+        assets.append({"name": "termux-app_v0.118.3+github-debug_sha256sums",
+                       "browser_download_url": base + "sha256sums", "digest": None})
+        return {"assets": assets}
+
+    def test_checksum_file_is_used_when_github_digest_is_missing(self):
+        data = b"current-termux-apk"
+        good = f"{hashlib.sha256(data).hexdigest()}  termux-app_v0.118.3+github-debug_arm64-v8a.apk\n"
+        bad = "0" * 64 + "  termux-app_v0.118.3+github-debug_arm64-v8a.apk\n"
+        for content, ok in [(good, True), (bad, False)]:
+            with self.subTest(ok=ok), tempfile.TemporaryDirectory() as temp:
+                responses = [io.BytesIO(json.dumps(self.release(data)).encode()), io.BytesIO(data),
+                             io.BytesIO(content.encode())]
+                with patch.object(installer.urllib.request, "urlopen", side_effect=responses):
+                    if ok:
+                        path = installer.latest_termux_apk("arm64-v8a", Path(temp))
+                        self.assertEqual(path.read_bytes(), data)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            installer.latest_termux_apk("arm64-v8a", Path(temp))
+                        self.assertFalse((Path(temp) / "termux.apk").exists())
+
+    def test_matching_abi_is_preferred(self):
+        data = b"apk"
+        names = ["termux-app_v1+github-debug_universal.apk", "termux-app_v1+github-debug_x86_64.apk",
+                 "termux-app_v1+github-debug_arm64-v8a.apk"]
+        release = self.release(data, "sha256:" + hashlib.sha256(data).hexdigest(), names)
+        with tempfile.TemporaryDirectory() as temp:
+            responses = [io.BytesIO(json.dumps(release).encode()), io.BytesIO(data)]
+            with patch.object(installer.urllib.request, "urlopen", side_effect=responses) as urlopen:
+                installer.latest_termux_apk("arm64-v8a", Path(temp))
+            self.assertTrue(urlopen.call_args_list[1].args[0].full_url.endswith("arm64-v8a.apk"))
+
+
+class AndroidTuningTests(unittest.TestCase):
+    def commands(self, sdk, packages):
+        from argparse import Namespace
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(installer, "adb_shell",
+                          return_value=subprocess.CompletedProcess([], 0, packages, "")), \
+             patch.object(installer.subprocess, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            installer.android_tuning(Namespace(adb="adb"), "serial", sdk)
+        return calls
+
+    def test_android_13_exempts_termux_boot_and_phantom_killer(self):
+        calls = self.commands(33, "package:com.termux\npackage:com.termux.boot\n")
+        self.assertIn("dumpsys deviceidle whitelist +com.termux", calls)
+        self.assertIn("dumpsys deviceidle whitelist +com.termux.boot", calls)
+        self.assertIn("settings put global settings_enable_monitor_phantom_procs false", calls)
+        self.assertTrue(any("max_phantom_processes" in call for call in calls))
+
+    def test_old_android_skips_unsupported_settings(self):
+        calls = self.commands(26, "package:com.termux\n")
+        self.assertIn("dumpsys deviceidle whitelist +com.termux", calls)
+        self.assertFalse(any("phantom" in call or "standby" in call or "termux.boot" in call for call in calls))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -87,9 +87,10 @@ direct Termux installation if your build does not allow it.
 | `--port` | Integer 1024–65535 | Set the panel's HTTPS port; default 8443 |
 | `--device` | ADB serial, repeatable | Select phones; Python launcher only |
 | `--adb` | Executable name or path | Select ADB; Python launcher only |
+| `--android-tuning` | `yes`, `no` | ADB only: install/open Termux:Boot, battery-optimization and background exemptions, Android 12+ phantom-process limit; default `yes` |
 | `--export-shell` | Output file path | Write a standalone Bash installer without deploying it; Python only |
 
-Interactive choice defaults are `boot=no`, `server-autostart=keep`,
+Interactive choice defaults are `boot=yes`, `server-autostart=keep`,
 `performance=manual`, and `start-now=yes`. A noninteractive Python launch uses
 and prints those defaults for omitted choices. Specify every choice explicitly
 when predictable unattended behavior matters. `--export-shell` exports the
@@ -98,7 +99,8 @@ installer itself; pass installation settings when running that shell file.
 ## First login
 
 Run `crafty-android status`, then open `https://127.0.0.1:8443` on the phone
-or `https://PHONE-IP:8443` from its LAN. Substitute your selected port. The
+or the LAN URL it prints (for example `https://192.168.1.50:8443`) from another
+device. If that fails, run `crafty-android doctor`. Substitute your selected port. The
 initial certificate is self-signed; verify the destination is your phone.
 
 Read the generated credentials in Termux:
