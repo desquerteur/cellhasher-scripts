@@ -3,8 +3,10 @@
 Cellhasher Android NAS Hub
 """
 
+import hashlib
 import json
 import os
+import re
 import ssl
 import subprocess
 import sys
@@ -25,6 +27,7 @@ if sys.platform == "win32":
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 ADB = os.environ.get("adb_path", "adb")
 devices = [device for device in os.environ.get("devices", "").split() if device]
+USER_AGENT = "Cellhasher-Android-NAS-Hub/1.0"
 TERMUX_RELEASES_API = "https://api.github.com/repos/termux/termux-app/releases/latest"
 
 SCRIPT_META = {
@@ -877,10 +880,14 @@ main_menu
 """
 
 def create_ssl_context():
+    """Return a certificate-verifying context; add certifi's CA bundle when available."""
+    context = ssl.create_default_context()
     try:
-        return ssl._create_unverified_context()
-    except Exception:
-        return ssl.create_default_context()
+        import certifi  # optional: embedded Python builds often lack system CAs
+    except ImportError:
+        return context
+    context.load_verify_locations(certifi.where())
+    return context
 
 
 def run_command(command, *, text=False, timeout=None):
@@ -893,32 +900,67 @@ def run_command(command, *, text=False, timeout=None):
 
 
 def fetch_json(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "Cellhasher-Android-NAS-Hub/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=30, context=create_ssl_context()) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
+def published_sha256(release_data, asset):
+    """Return the asset's SHA-256 from GitHub's digest field or the release checksum file."""
+    digest = asset.get("digest") or ""
+    if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        return digest[7:].lower()
+    for candidate in release_data.get("assets", []):
+        name = candidate.get("name", "").lower()
+        url = candidate.get("browser_download_url", "")
+        if "sha256" not in name or name.endswith(".apk") or not url.startswith("https://github.com/termux/"):
+            continue
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30, context=create_ssl_context()) as response:
+            text = response.read(1024 * 1024).decode("utf-8", "replace")
+        for line in text.splitlines():
+            parts = line.split()
+            if (len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0])
+                    and parts[1].lstrip("*").split("/")[-1] == asset["name"]):
+                return parts[0].lower()
+    return None
+
+
 def get_latest_termux_apk():
+    """Pick the universal APK (works on arm64, armv7 and x86 phones) and its SHA-256."""
     release_data = fetch_json(TERMUX_RELEASES_API)
-    assets = release_data.get("assets", [])
-    preferred_names = ["arm64-v8a", "universal", "apk"]
-    for needle in preferred_names:
-        for asset in assets:
-            name = asset.get("name", "").lower()
-            if needle in name and name.endswith(".apk"):
-                return asset["browser_download_url"], asset["name"], release_data.get("tag_name", "latest")
-    raise RuntimeError("No suitable Termux APK found in latest release")
+    assets = [
+        asset for asset in release_data.get("assets", [])
+        if asset.get("name", "").lower().endswith(".apk") and "apt-android-5" not in asset.get("name", "")
+    ]
+    assets.sort(key=lambda asset: "universal" not in asset["name"].lower())
+    if not assets or "universal" not in assets[0]["name"].lower():
+        raise RuntimeError("No universal Termux APK found in latest release")
+    asset = assets[0]
+    url = asset["browser_download_url"]
+    if not url.startswith("https://github.com/termux/termux-app/releases/download/"):
+        raise RuntimeError(f"Unexpected Termux APK source: {url}")
+    expected = published_sha256(release_data, asset)
+    if not expected:
+        raise RuntimeError("Termux release publishes no SHA-256 for the APK; install Termux manually")
+    return url, asset["name"], release_data.get("tag_name", "latest"), expected
 
 
-def download_file(url, filename):
+def download_file(url, filename, expected_sha256):
+    """Download to the temp dir and verify the SHA-256 before anything is installed."""
     local_path = os.path.join(tempfile.gettempdir(), filename)
-    request = urllib.request.Request(url, headers={"User-Agent": "Cellhasher-Android-NAS-Hub/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    digest = hashlib.sha256()
     with urllib.request.urlopen(request, timeout=180, context=create_ssl_context()) as response, open(local_path, "wb") as handle:
         while True:
             chunk = response.read(1024 * 128)
             if not chunk:
                 break
             handle.write(chunk)
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        os.remove(local_path)
+        raise RuntimeError(f"SHA-256 mismatch for {filename}; download discarded")
     return local_path
 
 
@@ -981,9 +1023,9 @@ def ensure_termux_on_devices(selected_devices):
 
     print()
     print("[*] Downloading latest Termux APK...")
-    apk_url, apk_name, tag_name = get_latest_termux_apk()
+    apk_url, apk_name, tag_name, apk_sha256 = get_latest_termux_apk()
     print(f"[*] Termux release: {tag_name}")
-    apk_path = download_file(apk_url, apk_name)
+    apk_path = download_file(apk_url, apk_name, apk_sha256)
     try:
         with ThreadPoolExecutor(max_workers=min(len(missing_devices), 4)) as executor:
             future_map = {executor.submit(install_termux, device_id, apk_path): device_id for device_id in missing_devices}
