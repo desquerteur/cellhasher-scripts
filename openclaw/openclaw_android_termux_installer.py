@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 OpenClaw Android Termux Installer for Cellhasher.
 
@@ -58,12 +58,6 @@ TERMUX_FALLBACK_APK_URL = (
 TERMUX_PACKAGE = "com.termux"
 TERMUX_HOME = "/data/user/0/com.termux/files/home"
 TERMUX_PREFIX = "/data/user/0/com.termux/files/usr"
-TERMUX_ENV = [
-    "env",
-    f"PATH={TERMUX_PREFIX}/bin:/system/bin",
-    f"HOME={TERMUX_HOME}",
-    f"PREFIX={TERMUX_PREFIX}",
-]
 
 TERMUX_SETUP_SCRIPT = r'''#!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
@@ -254,7 +248,11 @@ def run_subprocess(cmd, **kwargs):
     merged = {"capture_output": True, "text": True}
     merged.update(kwargs)
     print(f"[HOST] Running: {format_command(cmd)}")
-    result = subprocess.run(cmd, **merged)
+    try:
+        result = subprocess.run(cmd, **merged)
+    except subprocess.TimeoutExpired as exc:
+        # Report a hung adb call like a failed one so polling loops keep going.
+        result = subprocess.CompletedProcess(cmd, 124, stdout="", stderr=f"timed out after {exc.timeout} s")
     log_completed_process(result)
     return result
 
@@ -280,21 +278,17 @@ def log_completed_process(result):
     print(f"[HOST] Exit code: {result.returncode}")
 
 
-def adb_shell(device_id, *args, timeout=120000):
+def adb_shell(device_id, *args, timeout=120):
     return run_subprocess([ADB, "-s", device_id, "shell", *args], timeout=timeout)
 
 
-def termux_exec(device_id, *args, timeout=120000):
-    return adb_shell(device_id, "run-as", TERMUX_PACKAGE, *TERMUX_ENV, *args, timeout=timeout)
-
-
 def get_device_model(device_id):
-    result = adb_shell(device_id, "getprop", "ro.product.model", timeout=20000)
+    result = adb_shell(device_id, "getprop", "ro.product.model", timeout=20)
     return (result.stdout or "").strip() or "Unknown"
 
 
 def is_termux_installed(device_id):
-    result = adb_shell(device_id, "pm", "list", "packages", TERMUX_PACKAGE, timeout=20000)
+    result = adb_shell(device_id, "pm", "list", "packages", TERMUX_PACKAGE, timeout=20)
     return TERMUX_PACKAGE in (result.stdout or "")
 
 
@@ -333,7 +327,7 @@ def download_file(url, path):
 
 
 def install_termux_apk(device_id, apk_path):
-    result = run_subprocess([ADB, "-s", device_id, "install", "-r", apk_path], timeout=180000)
+    result = run_subprocess([ADB, "-s", device_id, "install", "-r", apk_path], timeout=180)
     combined = (result.stdout or "") + (result.stderr or "")
     return result.returncode == 0 or "Success" in combined, combined.strip()
 
@@ -346,14 +340,14 @@ def ensure_termux_permissions(device_id):
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.POST_NOTIFICATIONS",
     ]:
-        result = adb_shell(device_id, "pm", "grant", TERMUX_PACKAGE, permission, timeout=15000)
+        result = adb_shell(device_id, "pm", "grant", TERMUX_PACKAGE, permission, timeout=15)
         if result.returncode != 0:
             print(f"[WARN] Could not grant {permission}; continuing")
-    adb_shell(device_id, "settings", "put", "global", "stay_on_while_plugged_in", "3", timeout=15000)
+    adb_shell(device_id, "settings", "put", "global", "stay_on_while_plugged_in", "3", timeout=15)
 
 
 def push_file(device_id, local_path, remote_path):
-    result = run_subprocess([ADB, "-s", device_id, "push", local_path, remote_path], timeout=180000)
+    result = run_subprocess([ADB, "-s", device_id, "push", local_path, remote_path], timeout=180)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or f"adb push failed: {local_path}")
 
@@ -364,17 +358,36 @@ def write_temp_script(contents):
         return handle.name
 
 
+def wait_for_termux_bootstrap(device_id, timeout_sec=300, poll_sec=5):
+    """Wait until Termux finished its first-run bootstrap, so typed input is not lost."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        result = adb_shell(device_id, "run-as", TERMUX_PACKAGE, "test", "-x", f"{TERMUX_PREFIX}/bin/bash", timeout=15)
+        if result.returncode == 0:
+            return True
+        output = f"{result.stdout or ''}{result.stderr or ''}".lower()
+        if "not debuggable" in output or "unknown package" in output:
+            # Non-debug (F-Droid/Play) builds cannot be inspected; give the bootstrap time instead.
+            print(f"[{device_id}] [WARN] Cannot inspect Termux (not a debug build); waiting 30 s for its bootstrap")
+            time.sleep(30)
+            return False
+        time.sleep(poll_sec)
+    print(f"[{device_id}] [WARN] Termux bootstrap not detected after {timeout_sec} s; continuing")
+    return False
+
+
 def open_termux_and_run(device_id, command_text):
     print(f"[{device_id}] Opening Termux on the phone for visible execution")
-    adb_shell(device_id, "am", "force-stop", TERMUX_PACKAGE, timeout=15000)
-    adb_shell(device_id, "am", "start", "-n", "com.termux/com.termux.app.TermuxActivity", timeout=30000)
-    time.sleep(5)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "67"], timeout=30000)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "text", command_text], timeout=30000)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=30000)
+    adb_shell(device_id, "am", "force-stop", TERMUX_PACKAGE, timeout=15)
+    adb_shell(device_id, "am", "start", "-n", "com.termux/com.termux.app.TermuxActivity", timeout=30)
+    wait_for_termux_bootstrap(device_id)
+    time.sleep(3)
+    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "67"], timeout=30)
+    run_subprocess([ADB, "-s", device_id, "shell", "input", "text", command_text], timeout=30)
+    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=30)
 
 
-def read_termux_file(device_id, path, timeout=15000):
+def read_termux_file(device_id, path, timeout=15):
     return adb_shell(device_id, "run-as", TERMUX_PACKAGE, "cat", path, timeout=timeout)
 
 
@@ -383,14 +396,14 @@ def reset_termux_run_state(device_id):
         f"{TERMUX_HOME}/server/logs/openclaw-install.status",
         f"{TERMUX_HOME}/server/logs/openclaw-install.log",
     ]:
-        adb_shell(device_id, "run-as", TERMUX_PACKAGE, "rm", "-f", path, timeout=15000)
+        adb_shell(device_id, "run-as", TERMUX_PACKAGE, "rm", "-f", path, timeout=15)
 
 
 def wait_for_status(device_id, timeout_sec=2400, poll_sec=10):
     status_path = f"{TERMUX_HOME}/server/logs/openclaw-install.status"
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        result = read_termux_file(device_id, status_path, timeout=15000)
+        result = read_termux_file(device_id, status_path, timeout=15)
         status = (result.stdout or "").strip()
         if status == "success":
             return "success"
@@ -415,8 +428,7 @@ def process_device(device_id, apk_path, setup_script):
     reset_termux_run_state(device_id)
 
     push_file(device_id, setup_script, "/data/local/tmp/openclaw-termux-setup.sh")
-    adb_shell(device_id, "chmod", "755", "/data/local/tmp/openclaw-termux-setup.sh", timeout=15000)
-    adb_shell(device_id, "chmod", "755", "/data/local/tmp/openclaw-termux-setup.sh", timeout=15000)
+    adb_shell(device_id, "chmod", "755", "/data/local/tmp/openclaw-termux-setup.sh", timeout=15)
     open_termux_and_run(device_id, "bash%s/data/local/tmp/openclaw-termux-setup.sh")
     print(f"[{device_id}] Waiting for Termux setup status")
     status = wait_for_status(device_id)
