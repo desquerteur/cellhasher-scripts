@@ -51,8 +51,7 @@ SCRIPT_META = {
     "lastUpdated": "2026-03-21",
 }
 
-TERMUX_HUB_SCRIPT = r"""
-#!/data/data/com.termux/files/usr/bin/bash
+TERMUX_HUB_SCRIPT = r"""#!/data/data/com.termux/files/usr/bin/bash
 set +e
 
 BASE_DIR="$HOME/cellhasher-nas"
@@ -135,21 +134,52 @@ load_runtime() {
     DUFS_VERSION=""
     LAST_INSTALL_AT=""
     ADMIN_USER="admin"
-    ADMIN_PASS="admin123"
+    ADMIN_PASS=""
     UPLOADER_USER="uploader"
-    UPLOADER_PASS="upload123"
+    UPLOADER_PASS=""
     VIEWER_USER="viewer"
-    VIEWER_PASS="viewer123"
+    VIEWER_PASS=""
 
     if [ -f "$RUNTIME_ENV" ]; then
         . "$RUNTIME_ENV"
     fi
 
     [ -z "$NAS_ROOT" ] && NAS_ROOT="$DATA_DIR/storage"
+
+    # Each install gets its own random passwords instead of well-known defaults.
+    local generated=0
+    [ -z "$ADMIN_PASS" ] && ADMIN_PASS=$(random_password) && generated=1
+    [ -z "$UPLOADER_PASS" ] && UPLOADER_PASS=$(random_password) && generated=1
+    [ -z "$VIEWER_PASS" ] && VIEWER_PASS=$(random_password) && generated=1
+    if [ "$generated" -eq 1 ]; then
+        save_runtime
+    fi
+    return 0
+}
+
+random_password() {
+    local value=""
+    while [ "${#value}" -lt 16 ]; do
+        value="$value$(head -c 256 /dev/urandom | tr -dc 'A-Za-z0-9')"
+    done
+    printf '%s' "${value:0:16}"
+}
+
+uses_default_passwords() {
+    [ "$ADMIN_PASS" = "admin123" ] || [ "$UPLOADER_PASS" = "upload123" ] || [ "$VIEWER_PASS" = "viewer123" ]
+}
+
+show_credentials() {
+    echo "Login credentials (change them in Config -> Edit passwords):"
+    echo "  $ADMIN_USER / $ADMIN_PASS"
+    echo "  $UPLOADER_USER / $UPLOADER_PASS"
+    echo "  $VIEWER_USER / $VIEWER_PASS"
 }
 
 save_runtime() {
     ensure_base_dirs
+    : > "$RUNTIME_ENV"
+    chmod 600 "$RUNTIME_ENV" 2>/dev/null || true
     cat > "$RUNTIME_ENV" <<EOF
 NAS_PORT='$(safe_value "$NAS_PORT")'
 NAS_BIND='$(safe_value "$NAS_BIND")'
@@ -345,6 +375,9 @@ dashboard_header() {
     echo "External     : ${EXTERNAL_MODE}${EXTERNAL_PATH:+ -> $EXTERNAL_PATH}${RCLONE_REMOTE:+ -> $RCLONE_REMOTE}"
     echo "Users        : $ADMIN_USER, $UPLOADER_USER, $VIEWER_USER"
     echo "Last install : ${LAST_INSTALL_AT:-never}"
+    if uses_default_passwords; then
+        cecho "31" "WARNING      : a well-known default password is in use. Change it in Config -> Edit passwords."
+    fi
 }
 show_status_screen() {
     dashboard_header
@@ -382,6 +415,8 @@ show_info_screen() {
     echo "  admin    -> full read/write access to the whole NAS"
     echo "  uploader -> read/write on shared/upload and own user folder, read-only on shared/public"
     echo "  viewer   -> read-only on shared/public and own user folder"
+    echo ""
+    show_credentials
 }
 
 ensure_base_packages() {
@@ -425,6 +460,9 @@ install_dufs() {
     local release_json download_url archive_path extract_dir webdav_path version
     case "$(uname -m)" in
         aarch64|arm64) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-arm64-webdav.tar.gz" ;;
+        armv7l|armv8l|arm) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-armv7-webdav.tar.gz" ;;
+        x86_64) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-amd64-webdav.tar.gz" ;;
+        i686|i386) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-386-webdav.tar.gz" ;;
         *) cecho "31" "Unsupported device architecture for webdav: $(uname -m)"; return 1 ;;
     esac
     echo "[2/4] Fetching webdav release metadata..."
@@ -455,6 +493,8 @@ install_dufs() {
 
 write_dufs_config() {
     ensure_storage_layout
+    : > "$DUFS_CONFIG"
+    chmod 600 "$DUFS_CONFIG" 2>/dev/null || true
     cat > "$DUFS_CONFIG" <<EOF
 address: $(yaml_value "$NAS_BIND")
 port: $NAS_PORT
@@ -521,6 +561,8 @@ install_or_reinstall_nas() {
     LAST_INSTALL_AT=$(date '+%F %T')
     save_runtime
     cecho "32" "NAS installed or refreshed with webdav."
+    echo ""
+    show_credentials
 }
 
 start_nas() {
@@ -595,7 +637,7 @@ restart_nas() {
 uninstall_nas() {
     load_runtime
     dashboard_header
-    printf '\nThis removes the NAS files in %s\n' "$BASE_DIR"
+    printf '\nThis removes the NAS files in %s, including all data stored in the NAS.\n' "$BASE_DIR"
     printf 'Installed Termux packages are kept.\n'
     printf 'Continue uninstall? [y/N]: '
     read -r answer || answer=""
@@ -708,6 +750,11 @@ show_tunnel_status() { dashboard_header; printf '\n'; if tunnel_is_running; then
 start_tunnel() {
     load_runtime
     if ! nas_is_running; then echo "Start the NAS first."; return 1; fi
+    if uses_default_passwords; then
+        cecho "31" "Refusing to publish the NAS: a well-known default password is still in use."
+        echo "Change all passwords in Config -> Edit passwords, restart the NAS, then start the tunnel."
+        return 1
+    fi
     ensure_cloudflared || { echo "cloudflared install failed."; return 1; }
     : > "$TUNNEL_LOG_FILE"
     : > "$TUNNEL_STATUS_FILE"
