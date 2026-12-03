@@ -363,8 +363,13 @@ class LanAndBootTests(unittest.TestCase):
         path.chmod(0o755)
 
     def control(self, *args):
-        return subprocess.run([self.bash, "-s", "--", *args], input=installer.CONTROL,
-                              env=self.env, capture_output=True, text=True, timeout=30)
+        # Prepend the stubs inside Bash: Git for Windows' bash.exe wrapper puts
+        # its own /usr/bin first, so a PATH set via env would let the real curl
+        # or ip shadow the stubs. cygpath turns C:/... into /c/... there.
+        prelude = ('export PATH="$(cygpath -u "$STUB_BIN" 2>/dev/null || printf %s "$STUB_BIN"):$PATH"\n')
+        env = dict(self.env, STUB_BIN=self.bin.as_posix())
+        return subprocess.run([self.bash, "-s", "--", *args], input=prelude + installer.CONTROL,
+                              env=env, capture_output=True, text=True, timeout=120)
 
     def test_urls_show_real_lan_address_not_placeholder(self):
         result = self.control("urls")
