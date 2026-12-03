@@ -637,8 +637,15 @@ retry() {
     done
     return 1
 }
-retry pkg update -y
-retry pkg install -y proot-distro termux-services termux-tools curl util-linux python
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o Acquire::Retries=5 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+# Use apt-get, not pkg: the pkg wrapper needs a working curl, which an interrupted
+# earlier install (Termux killed, reboot, battery) can leave half-upgraded. Finish
+# any interrupted dpkg run, then upgrade everything so libraries match again.
+dpkg --force-confdef --force-confold --configure -a
+retry apt-get "${APT_OPTS[@]}" update
+retry apt-get "${APT_OPTS[@]}" full-upgrade
+retry apt-get "${APT_OPTS[@]}" install proot-distro termux-services termux-tools curl util-linux python
 if [[ -f "$SERVICE/run" && ! -f "$BASE/managed-v1" ]]; then
     echo 'Refusing to replace an unrecognized service'; exit 1
 fi
