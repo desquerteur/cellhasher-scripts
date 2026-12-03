@@ -51,8 +51,19 @@ printf 'running\n' > "$BASE/install.status"
 trap 'code=$?; if ((code)); then printf "failed:%s\n" "$code" > "$BASE/install.status"; echo "Installation failed. See $BASE/logs/install.log"; fi' EXIT
 # Keep the device awake during long package extraction as well as service use.
 if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock || true; fi
-pkg update -y
-pkg install -y proot-distro termux-services termux-tools curl util-linux python
+# Package mirrors drop connections now and then; retry instead of failing a long install.
+retry() {
+    local attempt
+    for attempt in 1 2 3; do
+        "$@" && return 0
+        ((attempt < 3)) || break
+        echo "Attempt $attempt failed: $*; retrying in $((attempt * 15))s" >&2
+        sleep $((attempt * 15))
+    done
+    return 1
+}
+retry pkg update -y
+retry pkg install -y proot-distro termux-services termux-tools curl util-linux python
 if [[ -f "$SERVICE/run" && ! -f "$BASE/managed-v1" ]]; then
     echo 'Refusing to replace an unrecognized service'; exit 1
 fi
@@ -275,13 +286,13 @@ port="$2"
 # PRoot has no systemd. Prevent package postinst hooks from starting services.
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 755 /usr/sbin/policy-rc.d
-apt-get update
-apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv \
+apt-get -o Acquire::Retries=5 update
+apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3 python3-venv \
     python3-dev build-essential pkg-config libffi-dev libssl-dev libjpeg-dev \
     zlib1g-dev rustc cargo passwd util-linux openjdk-21-jre-headless
 # Java 25 is useful for newer Minecraft releases; Java 21 remains available.
 if apt-cache show openjdk-25-jre-headless >/dev/null 2>&1; then
-    apt-get install -y --no-install-recommends openjdk-25-jre-headless
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends openjdk-25-jre-headless
 fi
 id crafty >/dev/null 2>&1 || useradd --create-home --shell /bin/bash crafty
 mkdir -p /opt/crafty
