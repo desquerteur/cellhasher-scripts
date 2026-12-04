@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 
@@ -927,6 +928,22 @@ def choices(args):
             "--start-now", args.start_now, "--performance", args.performance, "--port", str(args.port)]
 
 
+def wait_for_package_manager(adb, device, timeout=300):
+    """Wait until Android's package manager answers; it lags sys.boot_completed on slow or just-booted devices."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            result = subprocess.run([adb, "-s", device, "shell", "pm path android"],
+                                    capture_output=True, text=True, timeout=60, check=False)
+            if result.returncode == 0 and "package:" in result.stdout:
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Android package manager did not respond within {timeout}s")
+        time.sleep(5)
+
+
 def deploy(args, device, options, directory):
     if not re.fullmatch(r"[A-Za-z0-9_.:\-\[\]]+", device):
         raise ValueError("Invalid ADB device serial")
@@ -936,6 +953,7 @@ def deploy(args, device, options, directory):
     sdk = int(sdk_text) if sdk_text.isdigit() else 0
     if abi not in {"arm64-v8a", "x86_64"}:
         raise RuntimeError(f"Unsupported Android ABI: {abi}")
+    wait_for_package_manager(args.adb, device)
     packages = adb_shell(args.adb, device, "pm", "list", "packages", "com.termux", **output).stdout.splitlines()
     if "package:com.termux" not in packages:
         apk = latest_termux_apk(abi, directory)
