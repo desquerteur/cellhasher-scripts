@@ -300,6 +300,8 @@ class SyntaxTests(unittest.TestCase):
         self.assertIn("remote add origin https://gitlab.com/crafty-controller/crafty-4.git", setup)
         self.assertIn('fetch --depth 1 origin "$commit"', setup)
         self.assertNotIn("git clone", setup)
+        self.assertIn("update-ca-certificates --fresh", setup)
+        self.assertLess(setup.index("ca_bundle_ok ||"), setup.index("python3 -m venv"))
         self.assertEqual(setup.count("retry runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install"), 2)
         termux = (Path(__file__).resolve().parent.parent / "crafty_android_termux.sh").read_text(encoding="utf-8")
         self.assertIn("retry fresh_clone", termux)

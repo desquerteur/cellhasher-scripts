@@ -325,6 +325,20 @@ retry apt_run "${GUEST_APT[@]}" install --no-install-recommends ca-certificates 
 if apt-cache show openjdk-25-jre-headless >/dev/null 2>&1; then
     retry apt_run "${GUEST_APT[@]}" install --no-install-recommends openjdk-25-jre-headless
 fi
+# An interrupted ca-certificates setup can leave /etc/ca-certificates.conf and
+# the CA bundle empty while dpkg still lists the package as installed; pip then
+# fails every HTTPS request with NO_CERTIFICATE_OR_CRL_FOUND. Rebuild both.
+ca_bundle_ok() { grep -q 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt 2>/dev/null; }
+if ! ca_bundle_ok; then
+    echo 'CA certificate bundle is empty; rebuilding it.'
+    (
+        umask 022
+        cd /usr/share/ca-certificates
+        find . -name '*.crt' | sed 's|^\./||' | sort > /etc/ca-certificates.conf
+        update-ca-certificates --fresh
+    )
+    ca_bundle_ok || { echo 'CA certificate bundle is still empty.' >&2; exit 1; }
+fi
 id crafty >/dev/null 2>&1 || useradd --create-home --shell /bin/bash crafty
 mkdir -p /opt/crafty
 chown crafty:crafty /opt/crafty
