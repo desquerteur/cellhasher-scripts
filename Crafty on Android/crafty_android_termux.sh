@@ -293,6 +293,11 @@ port="$2"
 # PRoot has no systemd. Prevent package postinst hooks from starting services.
 printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 chmod 755 /usr/sbin/policy-rc.d
+export DEBIAN_FRONTEND=noninteractive
+# Finish a guest package install that was interrupted (Termux killed, reboot,
+# lost connection) before installing more; otherwise apt refuses to continue.
+dpkg --configure -a
+apt-get -o Acquire::Retries=5 install -y -f
 apt-get -o Acquire::Retries=5 update
 apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3 python3-venv \
     python3-dev build-essential pkg-config libffi-dev libssl-dev libjpeg-dev \
