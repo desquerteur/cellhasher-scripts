@@ -296,15 +296,28 @@ chmod 755 /usr/sbin/policy-rc.d
 export DEBIAN_FRONTEND=noninteractive
 # Finish a guest package install that was interrupted (Termux killed, reboot,
 # lost connection) before installing more; otherwise apt refuses to continue.
+# Ubuntu mirrors reset connections and DNS fails in bursts; Acquire::Retries only
+# retries single files, so retry whole apt runs (downloaded .debs are kept).
+retry() {
+    local attempt
+    for attempt in 1 2 3 4; do
+        "$@" && return 0
+        ((attempt < 4)) || break
+        echo "Attempt $attempt failed: $*; retrying in $((attempt * 20))s" >&2
+        sleep $((attempt * 20))
+    done
+    return 1
+}
+GUEST_APT=(-o Acquire::Retries=5 -y)
 dpkg --configure -a
-apt-get -o Acquire::Retries=5 install -y -f
-apt-get -o Acquire::Retries=5 update
-apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates git python3 python3-venv \
+retry apt-get "${GUEST_APT[@]}" install -f
+retry apt-get "${GUEST_APT[@]}" update
+retry apt-get "${GUEST_APT[@]}" install --no-install-recommends ca-certificates git python3 python3-venv \
     python3-dev build-essential pkg-config libffi-dev libssl-dev libjpeg-dev \
     zlib1g-dev rustc cargo passwd util-linux openjdk-21-jre-headless
 # Java 25 is useful for newer Minecraft releases; Java 21 remains available.
 if apt-cache show openjdk-25-jre-headless >/dev/null 2>&1; then
-    apt-get -o Acquire::Retries=5 install -y --no-install-recommends openjdk-25-jre-headless
+    retry apt-get "${GUEST_APT[@]}" install --no-install-recommends openjdk-25-jre-headless
 fi
 id crafty >/dev/null 2>&1 || useradd --create-home --shell /bin/bash crafty
 mkdir -p /opt/crafty
