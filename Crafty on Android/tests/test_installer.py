@@ -6,26 +6,24 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
-
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("installer", ROOT / "crafty_android_installer.py")
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 helper = {"__name__": "guest_helper"}
-exec(compile(installer.CONFIG_HELPER, "config-helper.py", "exec"), helper)
+exec(compile(installer.CONFIG_HELPER, "config-helper.py", "exec"), helper)  # noqa: S102 - runs the installer's own embedded payload, not external input
 runtime = {"__name__": "android_runtime"}
-exec(compile(installer.ANDROID_RUNTIME, "android-runtime.py", "exec"), runtime)
+exec(compile(installer.ANDROID_RUNTIME, "android-runtime.py", "exec"), runtime)  # noqa: S102 - runs the installer's own embedded payload, not external input
 
 
 class AndroidCompatibilityTests(unittest.TestCase):
@@ -224,9 +222,8 @@ class LauncherTests(unittest.TestCase):
         with patch.dict(os.environ, {"PREFIX": "", "devices": ""}), \
              patch.object(installer.shutil, "which", return_value="adb"), \
              patch.object(installer, "run", return_value=subprocess.CompletedProcess([], 0, "List of devices attached\n")), \
-             contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as error:
-                installer.main(args)
+             contextlib.redirect_stderr(io.StringIO()),              self.assertRaises(SystemExit) as error:
+            installer.main(args)
         self.assertEqual(error.exception.code, 2)
 
     def test_failed_device_returns_failure_and_next_device_runs(self):
@@ -240,9 +237,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_untrusted_serial_rejected_before_adb(self):
         args = argparse_args()
-        with patch.object(installer, "adb_shell") as adb:
-            with self.assertRaises(ValueError):
-                installer.deploy(args, "serial;touch BAD", [], Path("."))
+        with patch.object(installer, "adb_shell") as adb, self.assertRaises(ValueError):
+            installer.deploy(args, "serial;touch BAD", [], Path("."))
         adb.assert_not_called()
 
     def test_apk_integrity_and_source(self):
@@ -284,9 +280,18 @@ class SyntaxTests(unittest.TestCase):
         scripts["full_installer"] = installer.render_installer()
         for name, script in scripts.items():
             with self.subTest(name=name):
-                result = subprocess.run([bash, "-n"], input=script, text=True, capture_output=True, timeout=30)
+                result = subprocess.run([bash, "-n"], input=script, text=True, capture_output=True, timeout=30, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+
+    def test_every_apt_run_is_time_limited(self):
+        # A stalled mirror connection hung apt-get for 26+ minutes in proot,
+        # so retry never ran. Each apt run must go through the time-limited wrapper.
+        script = installer.render_installer()
+        self.assertNotRegex(script, r"retry apt-get")
+        self.assertEqual(script.count("timeout -k 30 2700 apt-get"), 2)
+        self.assertEqual(script.count("Acquire::http::Timeout=60"), 2)
+        self.assertEqual(script.count("retry apt_run"), 7)
 
     def test_guest_network_steps_retry_and_clone_atomically(self):
         setup = installer.GUEST_SETUP
@@ -311,8 +316,11 @@ class ShellControlTests(unittest.TestCase):
         self.env["MSYS_NO_PATHCONV"] = "1"
 
     def control(self, *args):
+        # One bash call takes ~2 s here but up to 6x longer on a loaded host
+        # (seen while an emulator runs); 15 s made the suite flaky. Same limit
+        # as LanAndBootTests.control.
         return subprocess.run([self.bash, "-s", "--", *args], input=installer.CONTROL,
-                              env=self.env, capture_output=True, text=True, timeout=15)
+                              env=self.env, capture_output=True, text=True, timeout=120, check=False)
 
     def test_boot_toggle_preserves_other_hooks(self):
         boot = self.home / ".termux/boot"
@@ -378,7 +386,7 @@ class LanAndBootTests(unittest.TestCase):
         prelude = ('export PATH="$(cygpath -u "$STUB_BIN" 2>/dev/null || printf %s "$STUB_BIN"):$PATH"\n')
         env = dict(self.env, STUB_BIN=self.bin.as_posix())
         return subprocess.run([self.bash, "-s", "--", *args], input=prelude + installer.CONTROL,
-                              env=env, capture_output=True, text=True, timeout=120)
+                              env=env, capture_output=True, text=True, timeout=120, check=False)
 
     def test_urls_show_real_lan_address_not_placeholder(self):
         result = self.control("urls")

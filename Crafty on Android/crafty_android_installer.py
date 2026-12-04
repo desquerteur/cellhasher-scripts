@@ -9,7 +9,6 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -18,7 +17,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-
+from pathlib import Path
 
 SCRIPT_META = {
     "id": "crafty-on-android-v1",
@@ -293,16 +292,19 @@ retry() {
     done
     return 1
 }
-GUEST_APT=(-o Acquire::Retries=5 -y)
+# A stalled mirror connection can leave apt waiting forever (seen in proot), so
+# every apt run gets network timeouts and a hard time limit; retry then reruns it.
+GUEST_APT=(-o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 -y)
+apt_run() { dpkg --configure -a || true; timeout -k 30 2700 apt-get "$@"; }
 dpkg --configure -a
-retry apt-get "${GUEST_APT[@]}" install -f
-retry apt-get "${GUEST_APT[@]}" update
-retry apt-get "${GUEST_APT[@]}" install --no-install-recommends ca-certificates git python3 python3-venv \
+retry apt_run "${GUEST_APT[@]}" install -f
+retry apt_run "${GUEST_APT[@]}" update
+retry apt_run "${GUEST_APT[@]}" install --no-install-recommends ca-certificates git python3 python3-venv \
     python3-dev build-essential pkg-config libffi-dev libssl-dev libjpeg-dev \
     zlib1g-dev rustc cargo passwd util-linux openjdk-21-jre-headless
 # Java 25 is useful for newer Minecraft releases; Java 21 remains available.
 if apt-cache show openjdk-25-jre-headless >/dev/null 2>&1; then
-    retry apt-get "${GUEST_APT[@]}" install --no-install-recommends openjdk-25-jre-headless
+    retry apt_run "${GUEST_APT[@]}" install --no-install-recommends openjdk-25-jre-headless
 fi
 id crafty >/dev/null 2>&1 || useradd --create-home --shell /bin/bash crafty
 mkdir -p /opt/crafty
@@ -664,14 +666,17 @@ retry() {
     return 1
 }
 export DEBIAN_FRONTEND=noninteractive
-APT_OPTS=(-y -o Acquire::Retries=5 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+APT_OPTS=(-y -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60
+          -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+# A stalled mirror connection can leave apt waiting forever; cap each run.
+apt_run() { dpkg --force-confdef --force-confold --configure -a || true; timeout -k 30 2700 apt-get "$@"; }
 # Use apt-get, not pkg: the pkg wrapper needs a working curl, which an interrupted
 # earlier install (Termux killed, reboot, battery) can leave half-upgraded. Finish
 # any interrupted dpkg run, then upgrade everything so libraries match again.
 dpkg --force-confdef --force-confold --configure -a
-retry apt-get "${APT_OPTS[@]}" update
-retry apt-get "${APT_OPTS[@]}" full-upgrade
-retry apt-get "${APT_OPTS[@]}" install proot-distro termux-services termux-tools curl util-linux python
+retry apt_run "${APT_OPTS[@]}" update
+retry apt_run "${APT_OPTS[@]}" full-upgrade
+retry apt_run "${APT_OPTS[@]}" install proot-distro termux-services termux-tools curl util-linux python
 if [[ -f "$SERVICE/run" && ! -f "$BASE/managed-v1" ]]; then
     echo 'Refusing to replace an unrecognized service'; exit 1
 fi
@@ -867,7 +872,7 @@ def android_tuning(args, device, sdk):
         steps.append(("phantom-process killer off", ("settings", "put", "global", "settings_enable_monitor_phantom_procs", "false")))
     for label, command in steps:
         result = subprocess.run([args.adb, "-s", device, "shell", shlex.join(command)],
-                                capture_output=True, text=True, timeout=30)
+                                check=False, capture_output=True, text=True, timeout=30)
         text = (result.stdout + result.stderr).lower()
         ok = result.returncode == 0 and "error" not in text and "exception" not in text
         print(f"[{device}] {'OK  ' if ok else 'SKIP'} {label}")
@@ -880,7 +885,7 @@ def ensure_termux_boot(args, device, directory, output):
         try:
             apk = download_release_apk("termux-boot", None, directory, "termux-boot.apk")
             result = subprocess.run([args.adb, "-s", device, "install", str(apk)],
-                                    capture_output=True, text=True, timeout=180)
+                                    check=False, capture_output=True, text=True, timeout=180)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"[{device}] WARN Termux:Boot not installed automatically: {error}")
             return False
@@ -895,14 +900,14 @@ def ensure_termux_boot(args, device, directory, output):
     # Opening it once leaves Android's stopped state; then its boot receiver runs.
     subprocess.run([args.adb, "-s", device, "shell",
                     shlex.join(["am", "start", "-n", "com.termux.boot/.BootActivity"])],
-                   capture_output=True, text=True, timeout=30)
+                   check=False, capture_output=True, text=True, timeout=30)
     print(f"[{device}] OK   Termux:Boot opened once (boot receiver enabled)")
     return True
 
 
 def device_lan_ips(args, device):
     result = subprocess.run([args.adb, "-s", device, "shell", "ip -4 -o addr show"],
-                            capture_output=True, text=True, timeout=30)
+                            check=False, capture_output=True, text=True, timeout=30)
     ips = []
     for line in result.stdout.splitlines():
         match = re.search(r"\sinet\s(\d+\.\d+\.\d+\.\d+)/", line)

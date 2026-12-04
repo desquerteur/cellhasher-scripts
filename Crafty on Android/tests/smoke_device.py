@@ -7,12 +7,11 @@ gracefully restarts the actual service, including any Minecraft servers.
 import argparse
 import importlib.util
 import json
-from pathlib import Path
 import ssl
 import subprocess
 import urllib.error
 import urllib.request
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("installer", ROOT / "crafty_android_installer.py")
