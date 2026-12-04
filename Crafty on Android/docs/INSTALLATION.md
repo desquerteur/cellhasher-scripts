@@ -23,7 +23,7 @@ Run these commands in the Android Termux app:
 ```sh
 pkg update -y
 pkg install -y python curl
-curl --fail --location 'https://raw.githubusercontent.com/EpicNori/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_installer.py' -o crafty_android_installer.py
+curl --fail --location 'https://raw.githubusercontent.com/desquerteur/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_installer.py' -o crafty_android_installer.py
 python crafty_android_installer.py
 ```
 
@@ -43,7 +43,7 @@ as described in [Operations](OPERATIONS.md#android-boot-startup).
 ## Standalone Bash alternative
 
 ```sh
-curl --fail --location 'https://raw.githubusercontent.com/EpicNori/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_termux.sh' -o crafty_android_termux.sh
+curl --fail --location 'https://raw.githubusercontent.com/desquerteur/cellhasher-scripts/main/Crafty%20on%20Android/crafty_android_termux.sh' -o crafty_android_termux.sh
 bash crafty_android_termux.sh --boot no --server-autostart keep --performance manual --start-now yes
 ```
 

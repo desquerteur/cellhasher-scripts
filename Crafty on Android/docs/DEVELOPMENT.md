@@ -92,6 +92,49 @@ Gameplay, world import, sustained memory/temperature behavior, and an actual
 Android reboot with Termux:Boot need separate acceptance tests. Record those
 results explicitly in [VALIDATION.md](../VALIDATION.md).
 
+## Emulator acceptance (no phone needed)
+
+`tests/emulator_acceptance.py` runs the issue #1 acceptance steps unattended
+on a dedicated Android emulator. It refuses any serial that is not
+`emulator-N` reporting `ro.kernel.qemu`/`ro.boot.qemu` = 1, so it can never
+reboot or reconfigure a real phone.
+
+One-time setup (Android SDK command-line tools, x86_64 image, WHPX/KVM):
+
+```sh
+sdkmanager "emulator" "platform-tools" "system-images;android-34;google_apis;x86_64"
+avdmanager create avd -n crafty-validate -k "system-images;android-34;google_apis;x86_64" -d pixel_6
+# config.ini: hw.ramSize=4096M, disk.dataPartition.size=16G, hw.cpu.ncore=4
+emulator -avd crafty-validate -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -port 5600
+```
+
+Then, from the project directory:
+
+```sh
+python tests/emulator_acceptance.py --adb PATH_TO_ADB --serial emulator-5600 --install --evidence evidence.json
+```
+
+It runs these checks:
+
+1. Install through the normal ADB path (Termux, Termux:Boot, battery
+   exemption, Crafty). An existing install is reused.
+2. `crafty-android status` and `crafty-android doctor`. The doctor must show
+   only `OK` lines.
+3. HTTPS from the PC to the emulator's non-loopback interface
+   (`adb emu redir`, which goes through the emulator NAT to `10.0.2.15`). It
+   does not use `adb forward`, so the check fails if the panel only listens on
+   127.0.0.1. It checks TLS against the device certificate and confirms that
+   unauthenticated API calls are denied.
+4. The same request with the battery unplugged and Android forced into Doze
+   (`dumpsys deviceidle force-idle`). This is the issue #1 root cause.
+5. `adb reboot`. A new `=== boot hook` line must appear in `boot.log`, and the
+   panel must answer from the PC again without a manual start. Then `status`
+   and `doctor` run again.
+
+What the emulator cannot show: a real Wi-Fi network (router AP isolation,
+DHCP), vendor battery managers (Samsung, Xiaomi, etc.) that go beyond AOSP
+Doze, ARM64-specific behaviour, and a Minecraft client joining on 25565.
+
 ## Upstream upgrades
 
 Crafty is pinned by `CRAFTY_COMMIT` in the Python source. Before changing it:
