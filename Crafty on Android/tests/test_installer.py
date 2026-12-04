@@ -297,7 +297,9 @@ class SyntaxTests(unittest.TestCase):
         setup = installer.GUEST_SETUP
         self.assertIn("retry fresh_clone", setup)
         self.assertIn("mv /opt/crafty/app.partial /opt/crafty/app", setup)
-        self.assertIn("git clone https://gitlab.com/crafty-controller/crafty-4.git /opt/crafty/app.partial", setup)
+        self.assertIn("remote add origin https://gitlab.com/crafty-controller/crafty-4.git", setup)
+        self.assertIn('fetch --depth 1 origin "$commit"', setup)
+        self.assertNotIn("git clone", setup)
         self.assertEqual(setup.count("retry runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install"), 2)
         termux = (Path(__file__).resolve().parent.parent / "crafty_android_termux.sh").read_text(encoding="utf-8")
         self.assertIn("retry fresh_clone", termux)

@@ -311,14 +311,18 @@ mkdir -p /opt/crafty
 chown crafty:crafty /opt/crafty
 if [[ ! -d /opt/crafty/app/.git ]]; then
     [[ ! -e /opt/crafty/app ]] || { echo 'Refusing to overwrite an unknown app directory'; exit 1; }
-    # Clone into a scratch directory and rename it only when complete, so a
+    # Fetch into a scratch directory and rename it only when complete, so a
     # dropped connection or a killed install never leaves a half-cloned app.
+    # Only the pinned commit is fetched (about 23 MB instead of 105 MB of full
+    # history), which keeps the transfer short enough for flaky phone networks.
     fresh_clone() {
         rm -rf /opt/crafty/app.partial
-        runuser -u crafty -- git clone https://gitlab.com/crafty-controller/crafty-4.git /opt/crafty/app.partial
+        runuser -u crafty -- git init -q /opt/crafty/app.partial &&
+        runuser -u crafty -- git -C /opt/crafty/app.partial remote add origin https://gitlab.com/crafty-controller/crafty-4.git &&
+        runuser -u crafty -- git -C /opt/crafty/app.partial -c protocol.version=2 fetch --depth 1 origin "$commit" &&
+        runuser -u crafty -- git -C /opt/crafty/app.partial checkout -q --detach FETCH_HEAD
     }
     retry fresh_clone
-    runuser -u crafty -- git -C /opt/crafty/app.partial checkout --detach "$commit"
     mv /opt/crafty/app.partial /opt/crafty/app
 else
     actual=$(runuser -u crafty -- git -C /opt/crafty/app rev-parse HEAD)
