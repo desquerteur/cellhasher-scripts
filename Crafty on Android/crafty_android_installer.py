@@ -427,9 +427,15 @@ start_supervisor() {
     done
     echo 'runit supervisor did not become ready' >&2; return 1
 }
+CELLULAR_IFACE_RE='^(v4-)?(r_)?(rmnet|ccmni|ccemni|pdp|wwan|seth_|sipa|clat|usb_rmnet)'
 lan_ips() {
     # Addresses other devices use. The UDP connect only selects a route; no
     # packet is sent. ip(8) adds secondary interfaces such as hotspot/USB/VPN.
+    # Mobile-data interfaces (rmnet/ccmni/clat ...) carry carrier addresses
+    # that nothing on the LAN can reach, so their addresses are dropped.
+    local cellular
+    cellular=$(ip -4 -o addr show 2>/dev/null \
+        | awk -v re="$CELLULAR_IFACE_RE" '{ split($2, n, "@"); if (tolower(n[1]) ~ re) { split($4, a, "/"); print a[1] } }' || true)
     {
         python - <<'CELLHASHER_LAN_IPS' 2>/dev/null || true
 import socket
@@ -442,7 +448,8 @@ for target in ("192.0.2.1", "10.255.255.255"):
         pass
 CELLHASHER_LAN_IPS
         ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}' || true
-    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v -E '^(127\.|0\.)' | awk '!seen[$0]++' || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v -E '^(127\.|0\.)' \
+      | grep -v -x -F -e "${cellular:-0.0.0.0}" | awk '!seen[$0]++' || true
 }
 print_urls() {
     local port ips ip
@@ -923,15 +930,30 @@ def ensure_termux_boot(args, device, directory, output):
     return True
 
 
+# Mobile-data interfaces (and their 464XLAT/clat stacks) carry carrier
+# addresses that no device on the LAN can reach; never offer them as URLs.
+CELLULAR_IFACE = re.compile(r"^(?:v4-)?(?:r_)?(?:rmnet|ccmni|ccemni|pdp|wwan|seth_|sipa|clat|usb_rmnet)",
+                            re.IGNORECASE)
+
+
+def parse_lan_ips(output):
+    """Return LAN-reachable IPv4 addresses from `ip -4 -o addr show` output."""
+    ips = []
+    for line in output.splitlines():
+        match = re.match(r"\s*\d+:\s+([^\s@]+)(?:@\S+)?\s+inet\s(\d+\.\d+\.\d+\.\d+)/", line)
+        if not match:
+            continue
+        iface, ip = match.groups()
+        if iface == "lo" or ip.startswith("127.") or CELLULAR_IFACE.match(iface) or ip in ips:
+            continue
+        ips.append(ip)
+    return ips
+
+
 def device_lan_ips(args, device):
     result = subprocess.run([args.adb, "-s", device, "shell", "ip -4 -o addr show"],
                             check=False, capture_output=True, text=True, timeout=30)
-    ips = []
-    for line in result.stdout.splitlines():
-        match = re.search(r"\sinet\s(\d+\.\d+\.\d+\.\d+)/", line)
-        if match and not match.group(1).startswith("127.") and match.group(1) not in ips:
-            ips.append(match.group(1))
-    return ips
+    return parse_lan_ips(result.stdout)
 
 
 def choices(args):

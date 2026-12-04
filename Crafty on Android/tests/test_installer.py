@@ -399,6 +399,32 @@ class LanAndBootTests(unittest.TestCase):
         self.assertIn("192.168.1.50:25565", result.stdout)
         self.assertNotIn("127.0.0.1:8443   Minecraft", result.stdout)
 
+    def test_urls_skip_mobile_data_addresses(self):
+        # Issue #17: carrier addresses on rmnet/ccmni/clat are unreachable from the LAN.
+        self.stub("python", "echo 100.64.3.7")
+        self.stub("ip", "echo '1: lo    inet 127.0.0.1/8 scope host lo'; "
+                        "echo '20: wlan0    inet 192.168.1.50/24 scope global wlan0'; "
+                        "echo '25: rmnet_data0    inet 100.64.3.7/30 scope global rmnet_data0'; "
+                        "echo '26: v4-rmnet_data0    inet 192.0.0.4/32 scope global v4-rmnet_data0'; "
+                        "echo '27: ccmni1    inet 10.33.1.2/8 scope global ccmni1'; "
+                        "echo '28: ap0    inet 192.168.43.1/24 scope global ap0'")
+        result = self.control("urls")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("https://192.168.1.50:8443", result.stdout)
+        self.assertIn("https://192.168.43.1:8443", result.stdout)
+        for carrier in ("100.64.3.7", "192.0.0.4", "10.33.1.2"):
+            self.assertNotIn(carrier, result.stdout)
+
+    def test_installer_lan_ips_skip_mobile_data(self):
+        output = ("1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n"
+                  "15: eth0    inet 10.0.2.15/8 brd 10.255.255.255 scope global eth0\n"
+                  "16: wlan0    inet 10.0.2.17/24 brd 10.0.2.255 scope global wlan0\n"
+                  "25: rmnet_data0    inet 100.64.3.7/30 scope global rmnet_data0\n"
+                  "26: v4-rmnet_data0    inet 192.0.0.4/32 scope global v4-rmnet_data0\n"
+                  "27: ccmni1    inet 10.33.1.2/8 scope global ccmni1\n"
+                  "29: tun0    inet 10.8.0.2/24 scope global tun0\n")
+        self.assertEqual(installer.parse_lan_ips(output), ["10.0.2.15", "10.0.2.17", "10.8.0.2"])
+
     def test_urls_without_network_explain_wifi(self):
         self.stub("ip", "exit 0")
         result = self.control("urls")

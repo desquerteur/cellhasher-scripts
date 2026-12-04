@@ -450,9 +450,15 @@ start_supervisor() {
     done
     echo 'runit supervisor did not become ready' >&2; return 1
 }
+CELLULAR_IFACE_RE='^(v4-)?(r_)?(rmnet|ccmni|ccemni|pdp|wwan|seth_|sipa|clat|usb_rmnet)'
 lan_ips() {
     # Addresses other devices use. The UDP connect only selects a route; no
     # packet is sent. ip(8) adds secondary interfaces such as hotspot/USB/VPN.
+    # Mobile-data interfaces (rmnet/ccmni/clat ...) carry carrier addresses
+    # that nothing on the LAN can reach, so their addresses are dropped.
+    local cellular
+    cellular=$(ip -4 -o addr show 2>/dev/null \
+        | awk -v re="$CELLULAR_IFACE_RE" '{ split($2, n, "@"); if (tolower(n[1]) ~ re) { split($4, a, "/"); print a[1] } }' || true)
     {
         python - <<'CELLHASHER_LAN_IPS' 2>/dev/null || true
 import socket
@@ -465,7 +471,8 @@ for target in ("192.0.2.1", "10.255.255.255"):
         pass
 CELLHASHER_LAN_IPS
         ip -4 -o addr show 2>/dev/null | awk '{split($4, a, "/"); print a[1]}' || true
-    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v -E '^(127\.|0\.)' | awk '!seen[$0]++' || true
+    } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v -E '^(127\.|0\.)' \
+      | grep -v -x -F -e "${cellular:-0.0.0.0}" | awk '!seen[$0]++' || true
 }
 print_urls() {
     local port ips ip
