@@ -309,8 +309,15 @@ mkdir -p /opt/crafty
 chown crafty:crafty /opt/crafty
 if [[ ! -d /opt/crafty/app/.git ]]; then
     [[ ! -e /opt/crafty/app ]] || { echo 'Refusing to overwrite an unknown app directory'; exit 1; }
-    runuser -u crafty -- git clone https://gitlab.com/crafty-controller/crafty-4.git /opt/crafty/app
-    runuser -u crafty -- git -C /opt/crafty/app checkout --detach "$commit"
+    # Clone into a scratch directory and rename it only when complete, so a
+    # dropped connection or a killed install never leaves a half-cloned app.
+    fresh_clone() {
+        rm -rf /opt/crafty/app.partial
+        runuser -u crafty -- git clone https://gitlab.com/crafty-controller/crafty-4.git /opt/crafty/app.partial
+    }
+    retry fresh_clone
+    runuser -u crafty -- git -C /opt/crafty/app.partial checkout --detach "$commit"
+    mv /opt/crafty/app.partial /opt/crafty/app
 else
     actual=$(runuser -u crafty -- git -C /opt/crafty/app rev-parse HEAD)
     [[ "$actual" == "$commit" ]] || {
@@ -318,8 +325,8 @@ else
     }
 fi
 runuser -u crafty -- python3 -m venv /opt/crafty/venv
-runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install --upgrade pip wheel
-runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install -r /opt/crafty/app/requirements.txt
+retry runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install --retries 10 --upgrade pip wheel
+retry runuser -u crafty -- /opt/crafty/venv/bin/python -m pip install --retries 10 -r /opt/crafty/app/requirements.txt
 runuser -u crafty -- /opt/crafty/venv/bin/python -m pip check
 install -o crafty -g crafty -m 700 /mnt/cellhasher/config-helper.py /opt/crafty/config-helper.py
 install -o crafty -g crafty -m 700 /mnt/cellhasher/guest-run.sh /opt/crafty/run.sh
