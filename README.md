@@ -48,9 +48,11 @@ GitHub (debug) build of Termux, not with the F-Droid or Play Store build.
 
 ## Security notes
 
-- The NAS generates random passwords on first run and shows them after
-  install; it refuses to open the public tunnel while a known default
-  password is still in use.
+- The NAS installs a pinned, SHA-256-checked webdav release and stores its
+  logins only as bcrypt hashes. New passwords are random and shown once after
+  install. Updating an existing install keeps its files and passwords; a
+  well-known default password (`admin123`, ...) is replaced. The public tunnel
+  opens only when the running server demonstrably requires a login.
 - Everything that listens on the network (NAS, Crafty, Minecraft) is reachable
   by every device on the same LAN. Use trusted networks.
 
@@ -60,6 +62,11 @@ GitHub (debug) build of Termux, not with the F-Droid or Play Store build.
 pip install ruff
 ruff check --select E9,F,B .
 python -m unittest discover -s "Crafty on Android/tests"
+python -m unittest discover -s "Nas on Android/tests" -p "test_*.py"
 ```
+
+The shell tests need bash (Git Bash on Windows). Emulator acceptance runs
+(`tests/emulator_acceptance.py` in each folder) refuse anything but an
+`emulator-N` serial; results are in each folder's `VALIDATION.md`.
 
 Code, comments, commits and docs are in English.

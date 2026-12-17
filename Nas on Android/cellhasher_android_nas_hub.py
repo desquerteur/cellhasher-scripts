@@ -36,11 +36,11 @@ SCRIPT_META = {
     "description": "Interactive Android NAS management hub for Cellhasher. Installs and manages a small multi-user WebDAV NAS in Termux, supports tunnel access, and syncs with external datakeeper targets.",
     "category": "Storage",
     "type": "python",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "author": "Cellhasher Team",
     "difficulty": "Advanced",
     "estimatedTime": "10-20 min",
-    "tags": ["android", "nas", "termux", "webdav", "dufs", "localtunnel", "rclone", "storage", "backup"],
+    "tags": ["android", "nas", "termux", "webdav", "cloudflared", "rclone", "storage", "backup"],
     "effects": {
         "power": {"reboot": False, "shutdown": False},
         "security": {"modifiesLockScreen": False},
@@ -48,7 +48,7 @@ SCRIPT_META = {
     "estimatedDurationSec": 1200,
     "downloads": 0,
     "rating": 5.0,
-    "lastUpdated": "2026-03-21",
+    "lastUpdated": "2026-12-17",
 }
 
 TERMUX_HUB_SCRIPT = r"""#!/data/data/com.termux/files/usr/bin/bash
@@ -72,16 +72,17 @@ TUNNEL_PID_FILE="$STATE_DIR/tunnel.pid"
 TUNNEL_LOG_FILE="$LOG_DIR/tunnel.log"
 TUNNEL_STATUS_FILE="$STATE_DIR/tunnel.status"
 TUNNEL_TOOL_FILE="$STATE_DIR/tunnel.tool"
-CF_BIN="/data/data/com.termux/files/usr/bin/cloudflared"
-NPM_PREFIX="$HOME/.npm-global"
-LT_BIN="$NPM_PREFIX/bin/lt"
-SERVER_URL=""
+APPLIED_FILE="$STATE_DIR/webdav.applied"
+# Pinned on purpose: webdav 6 changed its config format and broke "latest" installs.
+WEBDAV_VERSION="6.0.0"
 
 ensure_base_dirs() {
     mkdir -p "$BASE_DIR" "$BIN_DIR" "$ETC_DIR" "$DATA_DIR" "$LOG_DIR" "$STATE_DIR" "$TMP_DIR"
 }
 
 ensure_base_dirs
+# Tells the PC-side launcher that the typed command really started the hub.
+date +%s > "$STATE_DIR/hub.launched" 2>/dev/null
 
 cecho() {
     local color="$1"
@@ -134,10 +135,15 @@ load_runtime() {
     DUFS_VERSION=""
     LAST_INSTALL_AT=""
     ADMIN_USER="admin"
-    ADMIN_PASS=""
+    ADMIN_HASH=""
     UPLOADER_USER="uploader"
-    UPLOADER_PASS=""
+    UPLOADER_HASH=""
     VIEWER_USER="viewer"
+    VIEWER_HASH=""
+    # Plain-text passwords exist only in runtime.env files written before
+    # passwords were hashed; ensure_password_hashes migrates and drops them.
+    ADMIN_PASS=""
+    UPLOADER_PASS=""
     VIEWER_PASS=""
 
     if [ -f "$RUNTIME_ENV" ]; then
@@ -145,15 +151,6 @@ load_runtime() {
     fi
 
     [ -z "$NAS_ROOT" ] && NAS_ROOT="$DATA_DIR/storage"
-
-    # Each install gets its own random passwords instead of well-known defaults.
-    local generated=0
-    [ -z "$ADMIN_PASS" ] && ADMIN_PASS=$(random_password) && generated=1
-    [ -z "$UPLOADER_PASS" ] && UPLOADER_PASS=$(random_password) && generated=1
-    [ -z "$VIEWER_PASS" ] && VIEWER_PASS=$(random_password) && generated=1
-    if [ "$generated" -eq 1 ]; then
-        save_runtime
-    fi
     return 0
 }
 
@@ -165,15 +162,74 @@ random_password() {
     printf '%s' "${value:0:16}"
 }
 
-uses_default_passwords() {
-    [ "$ADMIN_PASS" = "admin123" ] || [ "$UPLOADER_PASS" = "upload123" ] || [ "$VIEWER_PASS" = "viewer123" ]
+is_default_password() {
+    case "$1" in admin123|upload123|viewer123) return 0 ;; *) return 1 ;; esac
 }
 
+valid_hash() {
+    printf '%s' "$1" | grep -Eq '^\{bcrypt\}\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$'
+}
+
+password_hashes_valid() {
+    valid_hash "$ADMIN_HASH" && valid_hash "$UPLOADER_HASH" && valid_hash "$VIEWER_HASH"
+}
+
+legacy_passwords_present() {
+    [ -n "$ADMIN_PASS$UPLOADER_PASS$VIEWER_PASS" ]
+}
+
+# Passwords created in this run; the only time they are ever shown.
+NEW_CREDENTIALS=""
+
 show_credentials() {
-    echo "Login credentials (change them in Config -> Edit passwords):"
-    echo "  $ADMIN_USER / $ADMIN_PASS"
-    echo "  $UPLOADER_USER / $UPLOADER_PASS"
-    echo "  $VIEWER_USER / $VIEWER_PASS"
+    echo "Users: $ADMIN_USER (admin), $UPLOADER_USER (uploader), $VIEWER_USER (viewer)"
+    if [ -n "$NEW_CREDENTIALS" ]; then
+        cecho "33" "New passwords - write them down now, they are stored only as hashes and not shown again:"
+        printf '%s' "$NEW_CREDENTIALS"
+        NEW_CREDENTIALS=""
+    else
+        echo "Passwords are stored only as bcrypt hashes. Set a new one in Users menu -> Edit passwords."
+    fi
+}
+
+LEGACY_BACKUP_DIR="$STATE_DIR/pre-hash-backup"
+
+# Turns every login into a bcrypt hash. An existing install keeps its own
+# passwords; a well-known default (admin123, ...) or a missing one is replaced
+# by a random password shown once. The old plain-text files are kept in
+# LEGACY_BACKUP_DIR until the NAS has started with the new config.
+ensure_password_hashes() {
+    local role user plain hash_var hash changed=0
+    if legacy_passwords_present && [ ! -d "$LEGACY_BACKUP_DIR" ]; then
+        mkdir -p "$LEGACY_BACKUP_DIR" && chmod 700 "$LEGACY_BACKUP_DIR"
+        cp -p "$RUNTIME_ENV" "$LEGACY_BACKUP_DIR/runtime.env" 2>/dev/null
+        [ -f "$DUFS_CONFIG" ] && cp -p "$DUFS_CONFIG" "$LEGACY_BACKUP_DIR/webdav.yaml"
+        chmod 600 "$LEGACY_BACKUP_DIR"/* 2>/dev/null
+    fi
+    for role in ADMIN UPLOADER VIEWER; do
+        hash_var="${role}_HASH"
+        valid_hash "${!hash_var}" && continue
+        eval "user=\$${role}_USER; plain=\$${role}_PASS"
+        if [ -z "$plain" ] || is_default_password "$plain"; then
+            plain=$(random_password)
+            NEW_CREDENTIALS="${NEW_CREDENTIALS}  $user / $plain"$'\n'
+        fi
+        hash=$(hash_password "$plain") || { cecho "31" "Could not hash the password for $user."; return 1; }
+        printf -v "$hash_var" '%s' "$hash"
+        changed=1
+    done
+    plain=""
+    if [ "$changed" -eq 1 ] || legacy_passwords_present; then
+        ADMIN_PASS=""; UPLOADER_PASS=""; VIEWER_PASS=""
+        save_runtime
+    fi
+}
+
+# Called once the NAS runs with hashed logins: the backup holds plain passwords.
+drop_legacy_backup() {
+    [ -d "$LEGACY_BACKUP_DIR" ] || return 0
+    rm -rf -- "$LEGACY_BACKUP_DIR"
+    echo "Old plain-text password files removed."
 }
 
 save_runtime() {
@@ -196,12 +252,21 @@ LAST_LAN_IP='$(safe_value "$LAST_LAN_IP")'
 DUFS_VERSION='$(safe_value "$DUFS_VERSION")'
 LAST_INSTALL_AT='$(safe_value "$LAST_INSTALL_AT")'
 ADMIN_USER='$(safe_value "$ADMIN_USER")'
-ADMIN_PASS='$(safe_value "$ADMIN_PASS")'
+ADMIN_HASH='$(safe_value "$ADMIN_HASH")'
 UPLOADER_USER='$(safe_value "$UPLOADER_USER")'
-UPLOADER_PASS='$(safe_value "$UPLOADER_PASS")'
+UPLOADER_HASH='$(safe_value "$UPLOADER_HASH")'
 VIEWER_USER='$(safe_value "$VIEWER_USER")'
+VIEWER_HASH='$(safe_value "$VIEWER_HASH")'
+EOF
+    # Plain-text passwords of an install that is not migrated yet stay until
+    # ensure_password_hashes has replaced them; they are never written anew.
+    if legacy_passwords_present; then
+        cat >> "$RUNTIME_ENV" <<EOF
+ADMIN_PASS='$(safe_value "$ADMIN_PASS")'
+UPLOADER_PASS='$(safe_value "$UPLOADER_PASS")'
 VIEWER_PASS='$(safe_value "$VIEWER_PASS")'
 EOF
+    fi
 }
 
 ensure_storage_layout() {
@@ -217,6 +282,10 @@ EOF
 
 validate_simple_token() {
     printf "%s" "$1" | grep -Eq '^[A-Za-z0-9._@-]{1,32}$'
+}
+
+valid_port() {
+    printf '%s' "$1" | grep -Eq '^[1-9][0-9]{3,4}$' && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
 valid_tunnel_url() {
@@ -295,6 +364,14 @@ nas_install_state() {
     fi
 }
 
+# A PID file can outlive its process (force-stop, reboot) and Android reuses PIDs,
+# so the command line has to match as well.
+pid_runs() {
+    kill -0 "$1" 2>/dev/null || return 1
+    [ -r "/proc/$1/cmdline" ] || return 0
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -q "$2"
+}
+
 nas_is_running() {
     local pid
     if [ ! -f "$DUFS_PID_FILE" ]; then
@@ -305,7 +382,7 @@ nas_is_running() {
         rm -f "$DUFS_PID_FILE"
         return 1
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_runs "$pid" webdav; then
         return 0
     fi
     rm -f "$DUFS_PID_FILE"
@@ -322,7 +399,7 @@ tunnel_is_running() {
         rm -f "$TUNNEL_PID_FILE"
         return 1
     fi
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_runs "$pid" cloudflared; then
         return 0
     fi
     rm -f "$TUNNEL_PID_FILE"
@@ -330,13 +407,16 @@ tunnel_is_running() {
 }
 
 extract_tunnel_url() {
-    if [ -f "$TUNNEL_STATUS_FILE" ]; then
-        grep -Eo 'https://[^[:space:]]+' "$TUNNEL_STATUS_FILE" | grep -E 'trycloudflare\.com|loca\.lt|localtunnel' | tail -n1
-        return
-    fi
-    if [ -f "$TUNNEL_LOG_FILE" ]; then
-        grep -Eo 'https://[^[:space:]]+' "$TUNNEL_LOG_FILE" | grep -E 'trycloudflare\.com|loca\.lt|localtunnel' | tail -n1
-    fi
+    local file url
+    for file in "$TUNNEL_STATUS_FILE" "$TUNNEL_LOG_FILE"; do
+        [ -f "$file" ] || continue
+        url=$(grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' "$file" | grep -v '//api\.' | tail -n1)
+        if [ -n "$url" ]; then
+            printf '%s\n' "$url"
+            return 0
+        fi
+    done
+    return 1
 }
 
 dashboard_header() {
@@ -375,8 +455,8 @@ dashboard_header() {
     echo "External     : ${EXTERNAL_MODE}${EXTERNAL_PATH:+ -> $EXTERNAL_PATH}${RCLONE_REMOTE:+ -> $RCLONE_REMOTE}"
     echo "Users        : $ADMIN_USER, $UPLOADER_USER, $VIEWER_USER"
     echo "Last install : ${LAST_INSTALL_AT:-never}"
-    if uses_default_passwords; then
-        cecho "31" "WARNING      : a well-known default password is in use. Change it in Config -> Edit passwords."
+    if nas_binary_installed && { ! webdav_current || legacy_passwords_present || ! password_hashes_valid; }; then
+        cecho "33" "UPDATE       : choose 'Install or reinstall NAS' to update webdav and hash the passwords (files and logins are kept)."
     fi
 }
 show_status_screen() {
@@ -394,7 +474,7 @@ show_status_screen() {
         echo "Tunnel tool  : $(cat "$TUNNEL_TOOL_FILE" 2>/dev/null || echo not set)"
     fi
     if command -v curl >/dev/null 2>&1; then
-        if curl -fsS -I "http://127.0.0.1:$NAS_PORT/" >/dev/null 2>&1; then echo "Loopback     : reachable"; else echo "Loopback     : not reachable"; fi
+        if curl -sS -o /dev/null --max-time 5 "http://127.0.0.1:$NAS_PORT/" 2>/dev/null; then echo "Loopback     : reachable"; else echo "Loopback     : not reachable"; fi
     else
         echo "Loopback     : curl not installed yet"
     fi
@@ -420,15 +500,18 @@ show_info_screen() {
 }
 
 ensure_base_packages() {
+    local rc
     ensure_base_dirs
     {
         echo "[$(date '+%F %T')] Updating Termux packages"
         pkg update -y || true
         yes '' | pkg upgrade -y 2>/dev/null || true
         echo "[$(date '+%F %T')] Installing required packages"
-        pkg install -y curl jq tar gzip unzip procps psmisc rsync nodejs rclone termux-tools
-        echo "[$(date '+%F %T')] Package step finished"
+        pkg install -y curl jq tar gzip unzip procps psmisc rsync rclone termux-tools
+        rc=$?
+        echo "[$(date '+%F %T')] Package step finished with exit code $rc"
     } >> "$INSTALL_LOG_FILE" 2>&1
+    return "$rc"
 }
 
 ensure_termux_storage_access() {
@@ -457,48 +540,81 @@ ensure_termux_storage_access() {
 }
 
 install_dufs() {
-    local release_json download_url archive_path extract_dir webdav_path version
+    local arch expected_sha256 download_url archive_path extract_dir webdav_path
     case "$(uname -m)" in
-        aarch64|arm64) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-arm64-webdav.tar.gz" ;;
-        armv7l|armv8l|arm) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-armv7-webdav.tar.gz" ;;
-        x86_64) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-amd64-webdav.tar.gz" ;;
-        i686|i386) download_url="https://github.com/hacdias/webdav/releases/latest/download/linux-386-webdav.tar.gz" ;;
+        aarch64|arm64) arch="arm64"; expected_sha256="8e34f043a4a324a4d5b7c827631556b48f266846124ceb5ad75e59b288b5d79a" ;;
+        armv7l|armv8l|arm) arch="armv7"; expected_sha256="eaa094e6e30b858df9183485d7cffbdaadb2e0aa7efa7aadd1ad147cefa0ae0d" ;;
+        x86_64) arch="amd64"; expected_sha256="ad2d01a60344e7089d0ecf8fb11cd69d69f3c0b740365007d8fa0023f2ed9cb9" ;;
+        i686|i386) arch="386"; expected_sha256="96384c4d8439d25e21dccc73754e40fbc0b3506eb3fcf5bd25f57d9404af65f4" ;;
         *) cecho "31" "Unsupported device architecture for webdav: $(uname -m)"; return 1 ;;
     esac
-    echo "[2/4] Fetching webdav release metadata..."
-    release_json=$(curl -fsSL --connect-timeout 20 --max-time 60 --retry 2 "https://api.github.com/repos/hacdias/webdav/releases/latest" 2>> "$INSTALL_LOG_FILE") || true
-    version=$(printf '%s' "$release_json" | jq -r '.tag_name // empty' 2>/dev/null | sed 's/^v//')
-    [ -z "$version" ] && version="latest"
+    download_url="https://github.com/hacdias/webdav/releases/download/v$WEBDAV_VERSION/linux-$arch-webdav.tar.gz"
     archive_path="$TMP_DIR/webdav.tar.gz"
     extract_dir="$TMP_DIR/webdav-extract"
     rm -rf "$extract_dir"
     mkdir -p "$extract_dir"
-    echo "[3/4] Downloading webdav $version..."
+    echo "[2/4] Downloading webdav $WEBDAV_VERSION ($arch)..."
     echo "This can take a minute on mobile data or slow Wi-Fi."
     curl --progress-bar -fL --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 2 "$download_url" -o "$archive_path" 2>> "$INSTALL_LOG_FILE" || { cecho "31" "Failed to download webdav."; return 1; }
+    echo "[3/4] Verifying the download..."
+    if ! printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c - >> "$INSTALL_LOG_FILE" 2>&1; then
+        rm -f "$archive_path"
+        cecho "31" "webdav download does not match its SHA-256 and was discarded."
+        return 1
+    fi
     echo "[4/4] Unpacking and installing webdav..."
     tar -xzf "$archive_path" -C "$extract_dir" >> "$INSTALL_LOG_FILE" 2>&1 || { cecho "31" "Failed to unpack webdav."; return 1; }
     webdav_path=$(find "$extract_dir" -type f -name webdav | head -n1)
     if [ -z "$webdav_path" ]; then cecho "31" "webdav binary was not found after unpacking."; return 1; fi
-    cp "$webdav_path" "$DUFS_BIN"
+    cp "$webdav_path" "$DUFS_BIN" || { cecho "31" "Could not install the webdav binary."; return 1; }
     chmod 755 "$DUFS_BIN"
+    rm -rf "$extract_dir" "$archive_path"
     if ! "$DUFS_BIN" version >/dev/null 2>&1; then
         cecho "31" "webdav installed but does not run on this device."
         return 1
     fi
-    DUFS_VERSION="$version"
+    DUFS_VERSION="$WEBDAV_VERSION"
     save_runtime
-    cecho "32" "webdav $version installed."
+    cecho "32" "webdav $WEBDAV_VERSION installed."
+}
+
+# webdav 6 only accepts bcrypt hashes. The password goes in through stdin
+# (printf is a shell builtin), so it never shows up in a process list.
+hash_password() {
+    local hash
+    hash=$(printf '%s\n' "$1" | "$DUFS_BIN" bcrypt 2>/dev/null | tr -d '\r')
+    hash="{bcrypt}$hash"
+    valid_hash "$hash" || return 1
+    printf '%s' "$hash"
+}
+
+webdav_current() {
+    nas_binary_installed && [ "$DUFS_VERSION" = "$WEBDAV_VERSION" ]
+}
+
+# Identifies the settings a running server was started with.
+settings_fingerprint() {
+    printf '%s\n' "$DUFS_VERSION" "$NAS_BIND" "$NAS_PORT" "$NAS_ROOT" "$ADMIN_USER" "$ADMIN_HASH" \
+        "$UPLOADER_USER" "$UPLOADER_HASH" "$VIEWER_USER" "$VIEWER_HASH" | sha256sum | cut -d' ' -f1
 }
 
 write_dufs_config() {
+    local admin_hash="$ADMIN_HASH" uploader_hash="$UPLOADER_HASH" viewer_hash="$VIEWER_HASH"
+    if ! webdav_current; then
+        cecho "33" "webdav $WEBDAV_VERSION is not installed yet. Use install or reinstall NAS (files and logins are kept)."
+        return 1
+    fi
+    if ! password_hashes_valid; then
+        cecho "31" "The NAS passwords are not hashed yet. Use install or reinstall NAS."
+        return 1
+    fi
     ensure_storage_layout
     : > "$DUFS_CONFIG"
     chmod 600 "$DUFS_CONFIG" 2>/dev/null || true
     cat > "$DUFS_CONFIG" <<EOF
-address: $(yaml_value "$NAS_BIND")
+address: '$(yaml_value "$NAS_BIND")'
 port: $NAS_PORT
-directory: $(yaml_value "$NAS_ROOT")
+directory: '$(yaml_value "$NAS_ROOT")'
 permissions: R
 log:
   format: console
@@ -506,28 +622,26 @@ log:
   outputs:
     - stderr
 users:
-  - username: $(yaml_value "$ADMIN_USER")
-    password: $(yaml_value "$ADMIN_PASS")
+  - username: '$(yaml_value "$ADMIN_USER")'
+    password: '$admin_hash'
     permissions: CRUD
-  - username: $(yaml_value "$UPLOADER_USER")
-    password: $(yaml_value "$UPLOADER_PASS")
-    directory: $(yaml_value "$NAS_ROOT")
+  - username: '$(yaml_value "$UPLOADER_USER")'
+    password: '$uploader_hash'
     permissions: none
     rules:
       - path: /shared/public/
         permissions: R
       - path: /shared/upload/
         permissions: CRUD
-      - path: /users/$(yaml_value "$UPLOADER_USER")/
+      - path: '/users/$(yaml_value "$UPLOADER_USER")/'
         permissions: CRUD
-  - username: $(yaml_value "$VIEWER_USER")
-    password: $(yaml_value "$VIEWER_PASS")
-    directory: $(yaml_value "$NAS_ROOT")
+  - username: '$(yaml_value "$VIEWER_USER")'
+    password: '$viewer_hash'
     permissions: none
     rules:
       - path: /shared/public/
         permissions: R
-      - path: /users/$(yaml_value "$VIEWER_USER")/
+      - path: '/users/$(yaml_value "$VIEWER_USER")/'
         permissions: R
 EOF
 }
@@ -556,8 +670,8 @@ install_or_reinstall_nas() {
         return 1
     }
     echo "Writing WebDAV NAS config and folders..."
-    ensure_storage_layout
-    write_dufs_config
+    ensure_password_hashes || return 1
+    write_dufs_config || return 1
     LAST_INSTALL_AT=$(date '+%F %T')
     save_runtime
     cecho "32" "NAS installed or refreshed with webdav."
@@ -571,6 +685,11 @@ start_nas() {
         cecho "31" "NAS binary is not installed yet. Use install or reinstall first."
         return 1
     fi
+    if ! webdav_current || ! password_hashes_valid || legacy_passwords_present; then
+        cecho "33" "This NAS needs the update to webdav $WEBDAV_VERSION with hashed passwords."
+        cecho "33" "Use 'Install or reinstall NAS': your files and passwords are kept."
+        return 1
+    fi
     if ! nas_config_valid; then
         cecho "31" "NAS config is missing or invalid."
         cecho "33" "Use install or reinstall NAS, or save/regenerate the NAS config first."
@@ -582,7 +701,7 @@ start_nas() {
         return 1
     fi
     if nas_is_running; then cecho "33" "NAS is already running."; return 0; fi
-    write_dufs_config
+    write_dufs_config || return 1
     if ! "$DUFS_BIN" version >/dev/null 2>&1; then
         cecho "31" "webdav binary is installed but could not execute."
         cecho "31" "Reinstall the NAS and check the install log."
@@ -591,9 +710,13 @@ start_nas() {
     clear_log_if_huge "$DUFS_LOG_FILE"
     nohup "$DUFS_BIN" -c "$DUFS_CONFIG" >> "$DUFS_LOG_FILE" 2>&1 &
     echo $! > "$DUFS_PID_FILE"
+    settings_fingerprint > "$APPLIED_FILE"
     sleep 3
     if nas_is_running; then
+        # Without a wake lock Android suspends the NAS once the screen is off.
+        command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1
         cecho "32" "NAS started."
+        if [ "$(login_probe "http://127.0.0.1:$NAS_PORT/")" = "401" ]; then drop_legacy_backup; fi
         local ip_addr
         ip_addr=$(get_device_ip)
         if [ "$ip_addr" != "Unknown" ]; then
@@ -626,6 +749,7 @@ stop_nas() {
     sleep 1
     if nas_is_running; then kill -9 "$pid" 2>/dev/null || true; fi
     rm -f "$DUFS_PID_FILE"
+    command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1
     cecho "32" "NAS stopped."
 }
 
@@ -649,9 +773,6 @@ uninstall_nas() {
     stop_tunnel >/dev/null 2>&1 || true
     stop_nas >/dev/null 2>&1 || true
     rm -rf "$BASE_DIR"
-    TUNNEL_URL=""
-    LAST_INSTALL_AT=""
-    save_runtime
     cecho "32" "NAS uninstalled."
 }
 
@@ -691,10 +812,10 @@ change_nas_port() {
     printf '\nCurrent port [%s], new port: ' "$NAS_PORT"
     read -r new_port || new_port=""
     if [ -z "$new_port" ]; then echo "Port unchanged."; return 0; fi
+    if ! valid_port "$new_port"; then echo "Invalid port. Use a number from 1024 to 65535."; return 1; fi
     NAS_PORT="$new_port"
-    write_dufs_config
     save_runtime
-    echo "Port updated to $NAS_PORT."
+    echo "Port updated to $NAS_PORT. Restart the NAS to apply it."
 }
 
 show_current_users() { dashboard_header; printf '\n'; echo "admin=$ADMIN_USER"; echo "uploader=$UPLOADER_USER"; echo "viewer=$VIEWER_USER"; echo "Passwords are set for all three users."; }
@@ -708,6 +829,8 @@ edit_username() {
     printf 'New username: '
     read -r value || value=""
     if ! validate_simple_token "$value"; then echo "Invalid username."; return 1; fi
+    case "$value" in .|..) echo "Invalid username."; return 1 ;; esac
+    case "$value" in "$ADMIN_USER"|"$UPLOADER_USER"|"$VIEWER_USER") echo "This username is already in use."; return 1 ;; esac
     case "$role" in
         1) ADMIN_USER="$value" ;;
         2) UPLOADER_USER="$value" ;;
@@ -716,7 +839,7 @@ edit_username() {
     esac
     ensure_storage_layout
     save_runtime
-    echo "Username updated. Regenerate the NAS config to apply it."
+    echo "Username updated. Restart the NAS to apply it."
 }
 
 edit_password() {
@@ -724,62 +847,193 @@ edit_password() {
     dashboard_header
     printf '\nEdit which password? [1=admin 2=uploader 3=viewer]: '
     read -r role || role=""
-    printf 'New password: '
-    read -r value || value=""
-    if ! validate_simple_token "$value"; then echo "Invalid password."; return 1; fi
+    case "$role" in 1|2|3) ;; *) echo "Invalid role."; return 1 ;; esac
+    if ! webdav_current; then echo "Install or reinstall the NAS first."; return 1; fi
+    printf 'New password (10-64 characters, empty = generate one): '
+    read -rs value || value=""
+    printf '\n'
+    if [ -z "$value" ]; then
+        value=$(random_password)
+        echo "New password: $value  (write it down now, it is not shown again)"
+    elif [ "${#value}" -lt 10 ] || [ "${#value}" -gt 64 ] || is_default_password "$value" \
+            || ! printf '%s' "$value" | grep -Eq '^[[:graph:]]+$'; then
+        value=""
+        echo "Invalid password: use 10-64 visible characters, no spaces, no default password."
+        return 1
+    fi
+    local hash
+    hash=$(hash_password "$value") || { value=""; echo "Could not hash the password."; return 1; }
+    value=""
     case "$role" in
-        1) ADMIN_PASS="$value" ;;
-        2) UPLOADER_PASS="$value" ;;
-        3) VIEWER_PASS="$value" ;;
-        *) echo "Invalid role."; return 1 ;;
+        1) ADMIN_HASH="$hash" ;;
+        2) UPLOADER_HASH="$hash" ;;
+        3) VIEWER_HASH="$hash" ;;
     esac
     save_runtime
-    echo "Password updated. Regenerate the NAS config to apply it."
+    echo "Password updated. Restart the NAS to apply it."
 }
 
-rewrite_nas_config_after_user_edits() { write_dufs_config; save_runtime; echo "NAS config regenerated."; }
+rewrite_nas_config_after_user_edits() { write_dufs_config || return 1; save_runtime; echo "NAS config regenerated. Restart the NAS to apply it."; }
 
 show_user_folders() { dashboard_header; printf '\n'; printf '%s\n' "$NAS_ROOT/shared/public" "$NAS_ROOT/shared/upload" "$NAS_ROOT/users/$ADMIN_USER" "$NAS_ROOT/users/$UPLOADER_USER" "$NAS_ROOT/users/$VIEWER_USER"; }
 
-configure_npm_prefix() { mkdir -p "$NPM_PREFIX/bin"; export PATH="$NPM_PREFIX/bin:$PATH"; npm config set prefix "$NPM_PREFIX" >/dev/null 2>&1 || true; }
-ensure_localtunnel() { configure_npm_prefix; [ -x "$LT_BIN" ] || npm install -g localtunnel >> "$INSTALL_LOG_FILE" 2>&1; [ -x "$LT_BIN" ]; }
 ensure_cloudflared() { command -v cloudflared >/dev/null 2>&1 || pkg install -y cloudflared >> "$INSTALL_LOG_FILE" 2>&1; command -v cloudflared >/dev/null 2>&1; }
 
 show_tunnel_status() { dashboard_header; printf '\n'; if tunnel_is_running; then echo "Tunnel: running"; else echo "Tunnel: stopped"; fi; extract_tunnel_url || true; }
 
+# HTTP status of an unauthenticated request, or 000 when nothing answers.
+login_probe() {
+    command -v curl >/dev/null 2>&1 || { printf '000'; return; }
+    curl -s -o /dev/null -m 10 -w '%{http_code}' "$1" 2>/dev/null || true
+}
+
+# Fails closed: the tunnel opens only when every check proves the NAS is protected.
+tunnel_safety_check() {
+    local target="http://$TUNNEL_LOCAL_HOST:$NAS_PORT/" status users hashes
+    if ! webdav_current; then
+        echo "webdav $WEBDAV_VERSION is not installed; use install or reinstall NAS."; return 1
+    fi
+    if legacy_passwords_present || ! password_hashes_valid; then
+        echo "The passwords are not stored as hashes yet; use install or reinstall NAS."; return 1
+    fi
+    if [ "$(cat "$APPLIED_FILE" 2>/dev/null)" != "$(settings_fingerprint)" ]; then
+        echo "The running NAS does not use the saved settings; restart the NAS first."; return 1
+    fi
+    users=$(grep -c '^  - username:' "$DUFS_CONFIG" 2>/dev/null)
+    hashes=$(grep -Ec "^    password: '\{bcrypt\}\\\$2" "$DUFS_CONFIG" 2>/dev/null)
+    if [ "$users" != "3" ] || [ "$hashes" != "3" ] || [ "$(grep -c 'password:' "$DUFS_CONFIG")" != "3" ] \
+            || grep -Eq '^ *(no_password|noPassword):' "$DUFS_CONFIG"; then
+        echo "The NAS config does not have exactly three hashed logins."; return 1
+    fi
+    status=$(login_probe "$target")
+    if [ "$status" != "401" ]; then
+        echo "$target answered HTTP $status without a login instead of 401."; return 1
+    fi
+}
+
 start_tunnel() {
+    local waited=0 reason
     load_runtime
     if ! nas_is_running; then echo "Start the NAS first."; return 1; fi
-    if uses_default_passwords; then
-        cecho "31" "Refusing to publish the NAS: a well-known default password is still in use."
-        echo "Change all passwords in Config -> Edit passwords, restart the NAS, then start the tunnel."
+    if tunnel_is_running; then echo "The tunnel is already running."; extract_tunnel_url; return 0; fi
+    # The running server keeps the logins it was started with, so saved changes
+    # (above all a new password) must be live before it goes public.
+    if [ "$(cat "$APPLIED_FILE" 2>/dev/null)" != "$(settings_fingerprint)" ] && webdav_current && password_hashes_valid; then
+        echo "Restarting the NAS so the saved settings and passwords are active..."
+        restart_nas || return 1
+    fi
+    if ! reason=$(tunnel_safety_check); then
+        cecho "31" "Refusing to publish the NAS: $reason"
         return 1
     fi
     ensure_cloudflared || { echo "cloudflared install failed."; return 1; }
     : > "$TUNNEL_LOG_FILE"
     : > "$TUNNEL_STATUS_FILE"
-    nohup sh -c "cloudflared tunnel --url \"http://$TUNNEL_LOCAL_HOST:$NAS_PORT\" --no-autoupdate" > "$TUNNEL_LOG_FILE" 2>&1 &
+    nohup cloudflared tunnel --url "http://$TUNNEL_LOCAL_HOST:$NAS_PORT" --no-autoupdate > "$TUNNEL_LOG_FILE" 2>&1 &
     echo $! > "$TUNNEL_PID_FILE"
     echo "cloudflared" > "$TUNNEL_TOOL_FILE"
-    sleep 8
-    TUNNEL_URL=$(extract_tunnel_url || true)
+    echo "Waiting for the tunnel URL..."
+    TUNNEL_URL=""
+    while [ "$waited" -lt 40 ]; do
+        sleep 1
+        waited=$((waited + 1))
+        TUNNEL_URL=$(extract_tunnel_url) && break
+        tunnel_is_running || break
+    done
+    save_runtime
+    if ! tunnel_is_running; then
+        cecho "31" "The tunnel stopped right away. Recent log:"
+        tail -n 15 "$TUNNEL_LOG_FILE"
+        return 1
+    fi
     if valid_tunnel_url "$TUNNEL_URL"; then
         printf '%s\n' "$TUNNEL_URL" > "$TUNNEL_STATUS_FILE"
+        cecho "32" "Tunnel URL: $TUNNEL_URL"
     else
-        TUNNEL_URL=""
+        cecho "33" "The tunnel is running but has no URL yet; check the tunnel log."
     fi
-    save_runtime
-    echo "${TUNNEL_URL:-Tunnel started; check logs.}"
 }
 
-stop_tunnel() { if tunnel_is_running; then kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true; rm -f "$TUNNEL_PID_FILE"; fi; TUNNEL_URL=""; save_runtime; echo "Tunnel stopped."; }
+stop_tunnel() {
+    if tunnel_is_running; then kill "$(cat "$TUNNEL_PID_FILE")" 2>/dev/null || true; fi
+    rm -f "$TUNNEL_PID_FILE" "$TUNNEL_STATUS_FILE" "$TUNNEL_LOG_FILE"
+    TUNNEL_URL=""
+    save_runtime
+    echo "Tunnel stopped."
+}
 show_tunnel_config() { dashboard_header; printf '\n'; echo "TUNNEL_PROVIDER=$TUNNEL_PROVIDER"; echo "TUNNEL_LOCAL_HOST=$TUNNEL_LOCAL_HOST"; echo "TUNNEL_URL=$TUNNEL_URL"; echo "TUNNEL_HOST=${TUNNEL_HOST:-auto}"; echo "TUNNEL_SUBDOMAIN=${TUNNEL_SUBDOMAIN:-auto}"; }
 edit_tunnel_settings() { dashboard_header; printf '\nLocal host [%s]: ' "$TUNNEL_LOCAL_HOST"; read -r v || v=""; [ -n "$v" ] && TUNNEL_LOCAL_HOST="$v"; TUNNEL_PROVIDER="cloudflared"; TUNNEL_HOST=""; TUNNEL_SUBDOMAIN=""; save_runtime; echo "Tunnel settings saved. Cloudflare quick tunnel is used automatically."; }
 
 show_external_target() { dashboard_header; printf '\n'; echo "mode=$EXTERNAL_MODE"; echo "path=$EXTERNAL_PATH"; echo "remote=$RCLONE_REMOTE"; }
-configure_external_target() { dashboard_header; printf '\n1.none 2.local/shared/SD folder 3.rclone remote\nSelect [1-3]: '; read -r c || c=""; case "$c" in 1) EXTERNAL_MODE="none"; EXTERNAL_PATH=""; RCLONE_REMOTE="";; 2) printf 'Folder path: '; read -r p || p=""; EXTERNAL_MODE="local"; EXTERNAL_PATH="$p"; RCLONE_REMOTE="";; 3) printf 'rclone remote:path: '; read -r p || p=""; EXTERNAL_MODE="rclone"; RCLONE_REMOTE="$p"; EXTERNAL_PATH="";; esac; save_runtime; echo "External target saved."; }
-push_data_to_external() { case "$EXTERNAL_MODE" in local) rsync -a --delete "$NAS_ROOT"/ "$EXTERNAL_PATH"/ >> "$SYNC_LOG_FILE" 2>&1 ;; rclone) rclone sync "$NAS_ROOT" "$RCLONE_REMOTE" >> "$SYNC_LOG_FILE" 2>&1 ;; *) echo "No external target configured."; return 1 ;; esac; echo "Push finished."; }
-pull_data_from_external() { case "$EXTERNAL_MODE" in local) rsync -a "$EXTERNAL_PATH"/ "$NAS_ROOT"/ >> "$SYNC_LOG_FILE" 2>&1 ;; rclone) rclone sync "$RCLONE_REMOTE" "$NAS_ROOT" >> "$SYNC_LOG_FILE" 2>&1 ;; *) echo "No external target configured."; return 1 ;; esac; echo "Pull finished."; }
+configure_external_target() {
+    dashboard_header
+    printf '\n1.none 2.local/shared/SD folder 3.rclone remote\nSelect [1-3]: '
+    read -r c || return 0
+    case "$c" in
+        1) EXTERNAL_MODE="none"; EXTERNAL_PATH=""; RCLONE_REMOTE="" ;;
+        2) printf 'Folder path (absolute): '; read -r p || p=""
+           if ! valid_external_path "$p"; then echo "Invalid folder. Use an absolute path outside the NAS folder, e.g. /sdcard/nas-backup."; return 1; fi
+           EXTERNAL_MODE="local"; EXTERNAL_PATH="$p"; RCLONE_REMOTE="" ;;
+        3) printf 'rclone remote:path: '; read -r p || p=""
+           if ! valid_rclone_remote "$p"; then echo "Invalid remote. Use the form remote:path."; return 1; fi
+           EXTERNAL_MODE="rclone"; RCLONE_REMOTE="$p"; EXTERNAL_PATH="" ;;
+        *) echo "Nothing changed."; return 0 ;;
+    esac
+    save_runtime
+    echo "External target saved."
+}
+
+# Never "/" and never a folder that contains, or lies inside, the NAS itself.
+valid_external_path() {
+    local target root
+    case "$1" in /*) ;; *) return 1 ;; esac
+    target=$(realpath -m -- "$1" 2>/dev/null) || return 1
+    root=$(realpath -m -- "$BASE_DIR" 2>/dev/null) || return 1
+    case "$target" in *[!/]*) ;; *) return 1 ;; esac
+    case "$root/" in "$target"/*) return 1 ;; esac
+    case "$target/" in "$root"/*) return 1 ;; esac
+    return 0
+}
+
+valid_rclone_remote() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.+@ -]*:'; }
+
+# Copies only: nothing is ever deleted on the receiving side, so a mistyped
+# folder or an empty source cannot wipe data.
+run_sync() {
+    local label="$1"
+    shift
+    echo "[$(date '+%F %T')] $label" >> "$SYNC_LOG_FILE"
+    if "$@" >> "$SYNC_LOG_FILE" 2>&1; then
+        cecho "32" "$label finished."
+    else
+        cecho "31" "$label failed. Recent sync log:"
+        tail -n 8 "$SYNC_LOG_FILE"
+        return 1
+    fi
+}
+push_data_to_external() {
+    case "$EXTERNAL_MODE" in
+        local)
+            if ! valid_external_path "$EXTERNAL_PATH"; then echo "The external folder is not valid. Configure it again."; return 1; fi
+            mkdir -p "$EXTERNAL_PATH" || { echo "Cannot create $EXTERNAL_PATH. Is storage access granted?"; return 1; }
+            run_sync "Push" rsync -rt --omit-dir-times "$NAS_ROOT"/ "$EXTERNAL_PATH"/ ;;
+        rclone)
+            if ! valid_rclone_remote "$RCLONE_REMOTE"; then echo "The rclone remote is not valid. Configure it again."; return 1; fi
+            run_sync "Push" rclone copy "$NAS_ROOT" "$RCLONE_REMOTE" ;;
+        *) echo "No external target configured."; return 1 ;;
+    esac
+}
+pull_data_from_external() {
+    case "$EXTERNAL_MODE" in
+        local)
+            if ! valid_external_path "$EXTERNAL_PATH" || [ ! -d "$EXTERNAL_PATH" ]; then echo "The external folder does not exist or is not valid."; return 1; fi
+            run_sync "Pull" rsync -rt --omit-dir-times "$EXTERNAL_PATH"/ "$NAS_ROOT"/ ;;
+        rclone)
+            if ! valid_rclone_remote "$RCLONE_REMOTE"; then echo "The rclone remote is not valid. Configure it again."; return 1; fi
+            run_sync "Pull" rclone copy "$RCLONE_REMOTE" "$NAS_ROOT" ;;
+        *) echo "No external target configured."; return 1 ;;
+    esac
+}
 
 logs_menu() {
     while true; do
@@ -792,7 +1046,7 @@ logs_menu() {
         echo "5. Clear logs"
         echo "6. Back"
         printf '\nSelect [1-6]: '
-        read -r c || c=""
+        read -r c || return 0
         case "$c" in
             1) [ -f "$INSTALL_LOG_FILE" ] && tail -n 80 "$INSTALL_LOG_FILE" || echo none; pause ;;
             2) [ -f "$DUFS_LOG_FILE" ] && tail -n 80 "$DUFS_LOG_FILE" || echo none; pause ;;
@@ -816,14 +1070,14 @@ config_menu() {
         echo "6. Save changes on-device"
         echo "7. Back"
         printf '\nSelect [1-7]: '
-        read -r c || c=""
+        read -r c || return 0
         case "$c" in
             1) show_runtime_config; pause ;;
             2) show_full_nas_config; pause ;;
             3) change_nas_port; pause ;;
             4) configure_external_target; pause ;;
             5) show_tunnel_config; pause ;;
-            6) write_dufs_config; save_runtime; echo saved; pause ;;
+            6) rewrite_nas_config_after_user_edits; pause ;;
             7|0|b|B|q|Q) return 0 ;;
         esac
     done
@@ -841,7 +1095,7 @@ users_menu() {
         echo "6. Show user folders"
         echo "7. Back"
         printf '\nSelect [1-7]: '
-        read -r c || c=""
+        read -r c || return 0
         case "$c" in
             1) show_current_users; pause ;;
             2) show_access_layers; pause ;;
@@ -865,7 +1119,7 @@ tunnel_menu() {
         echo "5. Edit tunnel settings"
         echo "6. Back"
         printf '\nSelect [1-6]: '
-        read -r c || c=""
+        read -r c || return 0
         case "$c" in
             1) show_tunnel_status; pause ;;
             2) start_tunnel; pause ;;
@@ -887,7 +1141,7 @@ external_datakeepers_menu() {
         echo "4. Pull data from external target"
         echo "5. Back"
         printf '\nSelect [1-5]: '
-        read -r c || c=""
+        read -r c || return 0
         case "$c" in
             1) show_external_target; pause ;;
             2) configure_external_target; pause ;;
@@ -898,12 +1152,25 @@ external_datakeepers_menu() {
     done
 }
 
+# Opening the hub from the PC force-stops Termux, which also ends a running NAS.
+# A PID file without its process means the NAS was not stopped on purpose.
+resume_nas() {
+    [ -f "$DUFS_PID_FILE" ] || return 0
+    nas_is_running && return 0
+    nas_installed || return 0
+    cecho "33" "The NAS was running before Termux was closed. Starting it again..."
+    start_nas
+    [ -f "$TUNNEL_PID_FILE" ] && echo "The public tunnel stays off until you start it again."
+    pause
+}
+
 main_menu() {
     load_runtime
+    resume_nas
     while true; do
         dashboard_header
         printf '\n1. Install or reinstall NAS\n2. Start NAS\n3. Stop NAS\n4. Restart NAS\n5. Uninstall NAS\n6. Show status\n7. Show info\n8. Config menu\n9. Users menu\n10. Tunnel menu\n11. External datakeepers\n12. Logs\n13. Refresh\n14. Exit\n\nSelect [1-14]: '
-        read -r choice || choice=""
+        read -r choice || exit 0
         case "$choice" in
             1) install_or_reinstall_nas; pause ;;
             2) start_nas; pause ;;
@@ -1013,7 +1280,8 @@ def download_file(url, filename, expected_sha256):
 
 def check_termux_installed(device_id):
     result = run_command([ADB, "-s", device_id, "shell", "pm", "list", "packages", "com.termux"], text=True, timeout=30)
-    return "com.termux" in (result.stdout or "")
+    # "pm list packages" matches substrings, so com.termux.boot alone must not count.
+    return "package:com.termux" in (result.stdout or "").split()
 
 
 def install_termux(device_id, apk_path):
@@ -1038,6 +1306,50 @@ def grant_termux_permissions(device_id):
             pass
 
 
+def wait_for_termux_bootstrap(device_id, timeout_sec=300, poll_sec=5):
+    """Wait until Termux finished its first-run bootstrap, so typed input is not lost."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        result = run_command(
+            [ADB, "-s", device_id, "shell", "run-as", "com.termux", "test", "-x", "/data/data/com.termux/files/usr/bin/bash"],
+            text=True, timeout=20)
+        if result.returncode == 0:
+            return True
+        output = f"{result.stdout or ''}{result.stderr or ''}".lower()
+        if "not debuggable" in output or "unknown package" in output:
+            # F-Droid/Play builds cannot be inspected; give the bootstrap time instead.
+            print(f"[{device_id}] Cannot inspect Termux (not a debug build); waiting 30 s for its bootstrap")
+            time.sleep(30)
+            return False
+        time.sleep(poll_sec)
+    print(f"[{device_id}] Termux bootstrap not detected after {timeout_sec} s; continuing")
+    return False
+
+
+HUB_MARKER = "/data/data/com.termux/files/home/cellhasher-nas/state/hub.launched"
+LAUNCH_ATTEMPTS = 3
+
+
+def termux_inspectable(device_id):
+    """True for the GitHub (debug) build of Termux, whose files run-as can read."""
+    result = run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "true"], text=True, timeout=20)
+    return result.returncode == 0
+
+
+def hub_marker_present(device_id):
+    result = run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "test", "-f", HUB_MARKER],
+                         text=True, timeout=20)
+    return result.returncode == 0
+
+
+def type_hub_command(device_id, device_script_path):
+    # Clear whatever a busy or half-ready Termux left on the prompt line, then type.
+    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "123", *(["67"] * 80)], timeout=30)
+    run_command([ADB, "-s", device_id, "shell", "input", "text", "bash%s" + device_script_path], timeout=20)
+    time.sleep(0.5)
+    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=20)
+
+
 def launch_hub_on_device(device_id, local_script_path):
     device_script_path = "/data/local/tmp/cellhasher_android_nas_hub.sh"
     run_command([ADB, "-s", device_id, "shell", "am", "force-stop", "com.termux"], timeout=20)
@@ -1048,11 +1360,22 @@ def launch_hub_on_device(device_id, local_script_path):
     run_command([ADB, "-s", device_id, "shell", "chmod", "755", device_script_path], timeout=20)
     grant_termux_permissions(device_id)
     run_command([ADB, "-s", device_id, "shell", "am", "start", "-n", "com.termux/com.termux.app.TermuxActivity"], timeout=30)
-    time.sleep(15)
-    run_command([ADB, "-s", device_id, "shell", "input", "text", "bash%s/data/local/tmp/cellhasher_android_nas_hub.sh"], timeout=20)
-    time.sleep(0.5)
-    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=20)
-    return f"[{device_id}] Success: Android NAS hub opened in Termux"
+    wait_for_termux_bootstrap(device_id)
+    time.sleep(5)
+    if not termux_inspectable(device_id):
+        # Store builds of Termux cannot be checked from ADB: one attempt, the user sees the result.
+        type_hub_command(device_id, device_script_path)
+        return f"[{device_id}] Typed the NAS hub command into Termux (not verifiable on this Termux build)"
+    run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "rm", "-f", HUB_MARKER], timeout=20)
+    # A phone under load can drop typed input (Termux "isn't responding"), so check the hub really started.
+    for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+        type_hub_command(device_id, device_script_path)
+        for _ in range(10):
+            time.sleep(3)
+            if hub_marker_present(device_id):
+                return f"[{device_id}] Success: Android NAS hub opened in Termux"
+        print(f"[{device_id}] The hub did not start (attempt {attempt}/{LAUNCH_ATTEMPTS}); typing the command again")
+    return f"[{device_id}] Error: the NAS hub did not start in Termux; open Termux and run: bash {device_script_path}"
 
 
 def ensure_termux_on_devices(selected_devices):
@@ -1099,7 +1422,7 @@ def ensure_termux_on_devices(selected_devices):
 def main():
     print("=" * 64)
     print("   Cellhasher Android NAS Hub")
-    print("   Termux | webdav | localtunnel | rclone")
+    print("   Termux | webdav | cloudflared | rclone")
     print("=" * 64)
     print()
     if not devices:
