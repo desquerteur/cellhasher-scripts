@@ -998,7 +998,8 @@ valid_external_path() {
 valid_rclone_remote() { printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.+@ -]*:'; }
 
 # Copies only: nothing is ever deleted on the receiving side, so a mistyped
-# folder or an empty source cannot wipe data.
+# folder or an empty source cannot wipe data. --update keeps a file that is
+# newer on the receiving side; FAT cards store times in 2 s steps.
 run_sync() {
     local label="$1"
     shift
@@ -1016,10 +1017,10 @@ push_data_to_external() {
         local)
             if ! valid_external_path "$EXTERNAL_PATH"; then echo "The external folder is not valid. Configure it again."; return 1; fi
             mkdir -p "$EXTERNAL_PATH" || { echo "Cannot create $EXTERNAL_PATH. Is storage access granted?"; return 1; }
-            run_sync "Push" rsync -rt --omit-dir-times "$NAS_ROOT"/ "$EXTERNAL_PATH"/ ;;
+            run_sync "Push" rsync -rt --update --modify-window=2 --omit-dir-times "$NAS_ROOT"/ "$EXTERNAL_PATH"/ ;;
         rclone)
             if ! valid_rclone_remote "$RCLONE_REMOTE"; then echo "The rclone remote is not valid. Configure it again."; return 1; fi
-            run_sync "Push" rclone copy "$NAS_ROOT" "$RCLONE_REMOTE" ;;
+            run_sync "Push" rclone copy --update "$NAS_ROOT" "$RCLONE_REMOTE" ;;
         *) echo "No external target configured."; return 1 ;;
     esac
 }
@@ -1027,10 +1028,10 @@ pull_data_from_external() {
     case "$EXTERNAL_MODE" in
         local)
             if ! valid_external_path "$EXTERNAL_PATH" || [ ! -d "$EXTERNAL_PATH" ]; then echo "The external folder does not exist or is not valid."; return 1; fi
-            run_sync "Pull" rsync -rt --omit-dir-times "$EXTERNAL_PATH"/ "$NAS_ROOT"/ ;;
+            run_sync "Pull" rsync -rt --update --modify-window=2 --omit-dir-times "$EXTERNAL_PATH"/ "$NAS_ROOT"/ ;;
         rclone)
             if ! valid_rclone_remote "$RCLONE_REMOTE"; then echo "The rclone remote is not valid. Configure it again."; return 1; fi
-            run_sync "Pull" rclone copy "$RCLONE_REMOTE" "$NAS_ROOT" ;;
+            run_sync "Pull" rclone copy --update "$RCLONE_REMOTE" "$NAS_ROOT" ;;
         *) echo "No external target configured."; return 1 ;;
     esac
 }
@@ -1137,9 +1138,10 @@ external_datakeepers_menu() {
         printf '\n'
         echo "1. Show current external target"
         echo "2. Configure mode"
-        echo "3. Push data to external target"
-        echo "4. Pull data from external target"
+        echo "3. Push: NAS -> external (replaces older files on the external target)"
+        echo "4. Pull: external -> NAS (replaces older files on the NAS)"
         echo "5. Back"
+        echo "Newer files on the receiving side are kept; nothing is deleted."
         printf '\nSelect [1-5]: '
         read -r c || return 0
         case "$c" in

@@ -98,6 +98,8 @@ PINGGY_API_PORT="4300"
 USER_AGENT="Cellhasher-Minecraft-Hub/1.0 (https://github.com/)"
 
 mkdir -p "$BASE_DIR" "$SERVER_DIR" "$STATE_DIR"
+# Tells the PC-side launcher that the typed command really started this hub.
+date +%s > "$STATE_DIR/hub.launched" 2>/dev/null || true
 
 install_mcs_command() {
     mkdir -p "$BASE_DIR" "$STATE_DIR"
@@ -1984,7 +1986,8 @@ def download_file(url, filename, expected_sha256):
 
 def check_termux_installed(device_id):
     result = run_command([ADB, "-s", device_id, "shell", "pm", "list", "packages", "com.termux"], text=True, timeout=30)
-    return "com.termux" in (result.stdout or "")
+    # Exact match: an add-on such as com.termux.boot alone is not Termux.
+    return "package:com.termux" in (result.stdout or "").split()
 
 
 def install_termux(device_id, apk_path):
@@ -2009,25 +2012,76 @@ def grant_termux_permissions(device_id):
             pass
 
 
+def wait_for_termux_bootstrap(device_id, timeout_sec=300, poll_sec=5):
+    """Wait until Termux finished its first-run bootstrap, so typed input is not lost."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        result = run_command(
+            [ADB, "-s", device_id, "shell", "run-as", "com.termux", "test", "-x", "/data/data/com.termux/files/usr/bin/bash"],
+            text=True, timeout=20)
+        if result.returncode == 0:
+            return True
+        output = f"{result.stdout or ''}{result.stderr or ''}".lower()
+        if "not debuggable" in output or "unknown package" in output:
+            # F-Droid/Play builds cannot be inspected; give the bootstrap time instead.
+            print(f"[{device_id}] Cannot inspect Termux (not a debug build); waiting 30 s for its bootstrap")
+            time.sleep(30)
+            return False
+        time.sleep(poll_sec)
+    print(f"[{device_id}] Termux bootstrap not detected after {timeout_sec} s; continuing")
+    return False
+
+
+HUB_MARKER = "/data/data/com.termux/files/home/cellhasher-mc/state/hub.launched"
+LAUNCH_ATTEMPTS = 3
+
+
+def termux_inspectable(device_id):
+    """True for the GitHub (debug) build of Termux, whose files run-as can read."""
+    result = run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "true"], text=True, timeout=20)
+    return result.returncode == 0
+
+
+def hub_marker_present(device_id):
+    result = run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "test", "-f", HUB_MARKER],
+                         text=True, timeout=20)
+    return result.returncode == 0
+
+
+def type_hub_command(device_id, device_script_path):
+    # Clear whatever a busy or half-ready Termux left on the prompt line, then type.
+    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "123", *(["67"] * 80)], timeout=30)
+    run_command([ADB, "-s", device_id, "shell", "input", "text", "bash%s" + device_script_path], timeout=20)
+    time.sleep(0.5)
+    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=20)
+
+
 def launch_hub_on_device(device_id, local_script_path):
     device_script_path = "/data/local/tmp/cellhasher_mc_hub.sh"
-
     run_command([ADB, "-s", device_id, "shell", "am", "force-stop", "com.termux"], timeout=20)
     time.sleep(1)
-
     push_result = run_command([ADB, "-s", device_id, "push", local_script_path, device_script_path], text=True, timeout=60)
     if push_result.returncode != 0:
         return f"[{device_id}] Error: failed to push Termux hub script"
-
     run_command([ADB, "-s", device_id, "shell", "chmod", "755", device_script_path], timeout=20)
     grant_termux_permissions(device_id)
     run_command([ADB, "-s", device_id, "shell", "am", "start", "-n", "com.termux/com.termux.app.TermuxActivity"], timeout=30)
-    time.sleep(15)
-
-    run_command([ADB, "-s", device_id, "shell", "input", "text", "bash%s/data/local/tmp/cellhasher_mc_hub.sh"], timeout=20)
-    time.sleep(0.5)
-    run_command([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=20)
-    return f"[{device_id}] Success: Minecraft hub opened in Termux"
+    wait_for_termux_bootstrap(device_id)
+    time.sleep(5)
+    if not termux_inspectable(device_id):
+        # Store builds of Termux cannot be checked from ADB: one attempt, the user sees the result.
+        type_hub_command(device_id, device_script_path)
+        return f"[{device_id}] Typed the Minecraft hub command into Termux (not verifiable on this Termux build)"
+    run_command([ADB, "-s", device_id, "shell", "run-as", "com.termux", "rm", "-f", HUB_MARKER], timeout=20)
+    # A phone under load can drop typed input (Termux "isn't responding"), so check the hub really started.
+    for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+        type_hub_command(device_id, device_script_path)
+        for _ in range(10):
+            time.sleep(3)
+            if hub_marker_present(device_id):
+                return f"[{device_id}] Success: Minecraft hub opened in Termux"
+        print(f"[{device_id}] The hub did not start (attempt {attempt}/{LAUNCH_ATTEMPTS}); typing the command again")
+    return f"[{device_id}] Error: the Minecraft hub did not start in Termux; open Termux and run: bash {device_script_path}"
 
 
 def ensure_termux_on_devices(selected_devices):

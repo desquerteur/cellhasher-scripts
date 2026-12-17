@@ -227,6 +227,30 @@ EXTERNAL_PATH="$HOME/backup"; push_data_to_external; cat "$SYNC_LOG_FILE"''')
         self.assertIn("RSYNC", out)
         self.assertNotIn("--delete", out)
 
+    def test_sync_keeps_newer_files_in_every_direction(self):
+        out = self.run_hub('''
+rsync() { echo "SYNC rsync $*"; }
+rclone() { echo "SYNC rclone $*"; }
+mkdir -p "$HOME/backup"
+EXTERNAL_MODE=local; EXTERNAL_PATH="$HOME/backup"; push_data_to_external; pull_data_from_external
+EXTERNAL_MODE=rclone; RCLONE_REMOTE="box:nas"; push_data_to_external; pull_data_from_external
+cat "$SYNC_LOG_FILE"''')
+        calls = [line for line in out.splitlines() if line.startswith("SYNC ")]
+        self.assertEqual(len(calls), 4, out)
+        for call in calls:
+            self.assertIn(" --update ", call)
+
+    @unittest.skipUnless(BASH and subprocess.run([BASH, "-c", "command -v rsync"], capture_output=True).returncode == 0,
+                         "rsync is not available")
+    def test_real_rsync_keeps_the_newer_file(self):
+        out = self.run_hub('''
+mkdir -p "$HOME/backup"; EXTERNAL_MODE=local; EXTERNAL_PATH="$HOME/backup"
+echo old > "$NAS_ROOT/a"; touch -d 2026-01-01 "$NAS_ROOT/a"; echo newer-edit > "$HOME/backup/a"
+push_data_to_external; echo "external=$(cat "$HOME/backup/a")"
+pull_data_from_external; echo "nas=$(cat "$NAS_ROOT/a")"''')
+        self.assertIn("external=newer-edit", out)
+        self.assertIn("nas=newer-edit", out)
+
     def test_failed_sync_is_reported(self):
         out = self.run_hub('''
 rsync() { echo "disk full"; return 23; }

@@ -8,9 +8,12 @@ Android network-interface workaround from Ali Solanki's guide, and launches the
 OpenClaw onboarding flow inside Ubuntu.
 """
 
+import hashlib
+import json
 import os
 import re
 import shlex
+import ssl
 import sys
 import tempfile
 import subprocess
@@ -49,15 +52,13 @@ SCRIPT_META = {
     "lastUpdated": "2026-03-27",
 }
 
-TERMUX_RELEASES_URL = "https://github.com/termux/termux-app/releases/latest"
-TERMUX_FALLBACK_APK_URL = (
-    "https://github.com/termux/termux-app/releases/download/"
-    "v0.119.0-beta.3/"
-    "termux-app_v0.119.0-beta.3+apt-android-7-github-debug_universal.apk"
-)
+TERMUX_RELEASES_API = "https://api.github.com/repos/termux/termux-app/releases/latest"
+USER_AGENT = "Cellhasher-OpenClaw-Installer/4.0"
+LAUNCH_ATTEMPTS = 3
 TERMUX_PACKAGE = "com.termux"
 TERMUX_HOME = "/data/user/0/com.termux/files/home"
 TERMUX_PREFIX = "/data/user/0/com.termux/files/usr"
+STATUS_PATH = f"{TERMUX_HOME}/server/logs/openclaw-install.status"
 
 TERMUX_SETUP_SCRIPT = r'''#!/data/data/com.termux/files/usr/bin/bash
 set -euo pipefail
@@ -289,41 +290,76 @@ def get_device_model(device_id):
 
 def is_termux_installed(device_id):
     result = adb_shell(device_id, "pm", "list", "packages", TERMUX_PACKAGE, timeout=20)
-    return TERMUX_PACKAGE in (result.stdout or "")
+    # Exact match: an add-on such as com.termux.boot alone is not Termux.
+    return f"package:{TERMUX_PACKAGE}" in (result.stdout or "").split()
+
+
+def create_ssl_context():
+    """Return a certificate-verifying context; add certifi's CA bundle when available."""
+    context = ssl.create_default_context()
+    try:
+        import certifi  # optional: embedded Python builds often lack system CAs
+    except ImportError:
+        return context
+    context.load_verify_locations(certifi.where())
+    return context
+
+
+def published_sha256(release_data, asset):
+    """Return the asset's SHA-256 from GitHub's digest field or the release checksum file."""
+    digest = asset.get("digest") or ""
+    if re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        return digest[7:].lower()
+    for candidate in release_data.get("assets", []):
+        name = candidate.get("name", "").lower()
+        url = candidate.get("browser_download_url", "")
+        if "sha256" not in name or name.endswith(".apk") or not url.startswith("https://github.com/termux/"):
+            continue
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=30, context=create_ssl_context()) as response:
+            text = response.read(1024 * 1024).decode("utf-8", "replace")
+        for line in text.splitlines():
+            parts = line.split()
+            if (len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0])
+                    and parts[1].lstrip("*").split("/")[-1] == asset["name"]):
+                return parts[0].lower()
+    return None
 
 
 def fetch_termux_apk():
-    req = urllib.request.Request(TERMUX_RELEASES_URL, headers={"User-Agent": "Cellhasher-OpenClaw-Installer/3.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            html = response.read().decode("utf-8", "replace")
-            final_url = response.geturl()
-    except Exception:
-        html = ""
-        final_url = ""
-
-    pattern = re.compile(
-        r'/termux/termux-app/releases/download/[^"]+/'
-        r'(termux-app_[^"]*apt-android-7[^"]*universal\.apk)'
-    )
-    match = pattern.search(html)
-    if match:
-        return "https://github.com" + match.group(0), match.group(1)
-
-    if final_url:
-        print("[WARN] Failed to parse latest Termux asset, using fallback.")
-    return TERMUX_FALLBACK_APK_URL, TERMUX_FALLBACK_APK_URL.rsplit("/", 1)[-1]
+    """Return URL, name and published SHA-256 of the latest universal Termux APK."""
+    request = urllib.request.Request(TERMUX_RELEASES_API, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=30, context=create_ssl_context()) as response:
+        release_data = json.loads(response.read().decode("utf-8"))
+    for asset in release_data.get("assets", []):
+        name = asset.get("name", "")
+        if not name.endswith("universal.apk") or "apt-android-5" in name:
+            continue
+        url = asset["browser_download_url"]
+        if not url.startswith("https://github.com/termux/termux-app/releases/download/"):
+            raise RuntimeError(f"Unexpected Termux APK source: {url}")
+        expected = published_sha256(release_data, asset)
+        if not expected:
+            raise RuntimeError("Termux release publishes no SHA-256 for the APK; install Termux manually")
+        return url, name, expected
+    raise RuntimeError("No universal Termux APK found in latest release")
 
 
-def download_file(url, path):
+def download_file(url, path, expected_sha256):
+    """Download and verify the SHA-256 before anything is installed."""
     print(f"[*] Downloading: {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=180) as response, open(path, "wb") as handle:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(request, timeout=180, context=create_ssl_context()) as response, open(path, "wb") as handle:
         while True:
             chunk = response.read(1024 * 64)
             if not chunk:
                 break
             handle.write(chunk)
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        os.remove(path)
+        raise RuntimeError(f"SHA-256 mismatch for {os.path.basename(path)}; download discarded")
 
 
 def install_termux_apk(device_id, apk_path):
@@ -376,15 +412,41 @@ def wait_for_termux_bootstrap(device_id, timeout_sec=300, poll_sec=5):
     return False
 
 
+def termux_inspectable(device_id):
+    """True for the GitHub (debug) build of Termux, whose files run-as can read."""
+    return adb_shell(device_id, "run-as", TERMUX_PACKAGE, "true", timeout=20).returncode == 0
+
+
+def type_command(device_id, command_text):
+    # Clear whatever a busy or half-ready Termux left on the prompt line, then type.
+    adb_shell(device_id, "input", "keyevent", "123", *(["67"] * 80), timeout=30)
+    adb_shell(device_id, "input", "text", command_text, timeout=30)
+    time.sleep(0.5)
+    adb_shell(device_id, "input", "keyevent", "66", timeout=30)
+
+
 def open_termux_and_run(device_id, command_text):
+    """Type the command into Termux. Returns "started", "unverifiable" or "lost"."""
     print(f"[{device_id}] Opening Termux on the phone for visible execution")
     adb_shell(device_id, "am", "force-stop", TERMUX_PACKAGE, timeout=15)
     adb_shell(device_id, "am", "start", "-n", "com.termux/com.termux.app.TermuxActivity", timeout=30)
     wait_for_termux_bootstrap(device_id)
-    time.sleep(3)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "67"], timeout=30)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "text", command_text], timeout=30)
-    run_subprocess([ADB, "-s", device_id, "shell", "input", "keyevent", "66"], timeout=30)
+    time.sleep(5)
+    if not termux_inspectable(device_id):
+        # Store builds of Termux cannot be checked from ADB: one attempt, the user sees the result.
+        type_command(device_id, command_text)
+        return "unverifiable"
+    # Termux is stopped and restarted above, so an old status file cannot be rewritten by an old run.
+    reset_termux_run_state(device_id)
+    # A phone under load can drop typed input, so check the setup script really started.
+    for attempt in range(1, LAUNCH_ATTEMPTS + 1):
+        type_command(device_id, command_text)
+        for _ in range(10):
+            time.sleep(3)
+            if adb_shell(device_id, "run-as", TERMUX_PACKAGE, "test", "-f", STATUS_PATH, timeout=20).returncode == 0:
+                return "started"
+        print(f"[{device_id}] The setup did not start (attempt {attempt}/{LAUNCH_ATTEMPTS}); typing the command again")
+    return "lost"
 
 
 def read_termux_file(device_id, path, timeout=15):
@@ -393,17 +455,16 @@ def read_termux_file(device_id, path, timeout=15):
 
 def reset_termux_run_state(device_id):
     for path in [
-        f"{TERMUX_HOME}/server/logs/openclaw-install.status",
+        STATUS_PATH,
         f"{TERMUX_HOME}/server/logs/openclaw-install.log",
     ]:
         adb_shell(device_id, "run-as", TERMUX_PACKAGE, "rm", "-f", path, timeout=15)
 
 
 def wait_for_status(device_id, timeout_sec=2400, poll_sec=10):
-    status_path = f"{TERMUX_HOME}/server/logs/openclaw-install.status"
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        result = read_termux_file(device_id, status_path, timeout=15)
+        result = read_termux_file(device_id, STATUS_PATH, timeout=15)
         status = (result.stdout or "").strip()
         if status == "success":
             return "success"
@@ -425,11 +486,14 @@ def process_device(device_id, apk_path, setup_script):
         print(f"[{device_id}] Termux already installed")
 
     ensure_termux_permissions(device_id)
-    reset_termux_run_state(device_id)
 
     push_file(device_id, setup_script, "/data/local/tmp/openclaw-termux-setup.sh")
     adb_shell(device_id, "chmod", "755", "/data/local/tmp/openclaw-termux-setup.sh", timeout=15)
-    open_termux_and_run(device_id, "bash%s/data/local/tmp/openclaw-termux-setup.sh")
+    launch = open_termux_and_run(device_id, "bash%s/data/local/tmp/openclaw-termux-setup.sh")
+    if launch == "unverifiable":
+        return f"[{device_id}] UNVERIFIED - Typed the setup command into Termux; this Termux build cannot be checked from the PC, follow it on the phone"
+    if launch == "lost":
+        return f"[{device_id}] FAILED - Setup did not start in Termux; open Termux and run: bash /data/local/tmp/openclaw-termux-setup.sh"
     print(f"[{device_id}] Waiting for Termux setup status")
     status = wait_for_status(device_id)
     if status == "success":
@@ -460,10 +524,10 @@ def main():
     print()
 
     try:
-        apk_url, apk_name = fetch_termux_apk()
+        apk_url, apk_name, apk_sha256 = fetch_termux_apk()
         apk_path = os.path.join(tempfile.gettempdir(), apk_name)
         print(f"[*] Downloading Termux APK: {apk_name}")
-        download_file(apk_url, apk_path)
+        download_file(apk_url, apk_path, apk_sha256)
 
     except Exception as exc:
         print(f"[ERROR] Host-side dependency preparation failed: {exc}")

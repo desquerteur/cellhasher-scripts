@@ -1,0 +1,113 @@
+"""Offline tests for the PC side of the OpenClaw installer. No phone needed."""
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "openclaw_android_termux_installer.py"
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("openclaw_installer", SCRIPT)
+installer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(installer)
+
+GIT_BASH = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+BASH = str(GIT_BASH) if sys.platform == "win32" and GIT_BASH.exists() else shutil.which("bash")
+APK = "termux-app_v1+apt-android-7-github-debug_universal.apk"
+URL = "https://github.com/termux/termux-app/releases/download/v1/" + APK
+
+
+class LaunchTests(unittest.TestCase):
+    def process(self, started_after_attempts, inspectable=True, status="success"):
+        typed = []
+
+        def fake(command, **_kwargs):
+            args = command[4:]
+            code, out = 0, ""
+            if args[:2] == ["input", "text"]:
+                typed.append(args[2])
+            elif args[:2] == ["pm", "list"]:
+                out = "package:com.termux\n"
+            elif args == ["run-as", "com.termux", "true"]:
+                code = 0 if inspectable else 1
+            elif args[:4] == ["run-as", "com.termux", "test", "-f"]:
+                code = 0 if len(typed) >= started_after_attempts else 1
+            elif args[:3] == ["run-as", "com.termux", "cat"]:
+                out = status
+            return mock.Mock(returncode=code, stdout=out, stderr="")
+
+        with mock.patch.object(installer, "run_subprocess", side_effect=fake), \
+                mock.patch.object(installer.time, "sleep"), mock.patch("builtins.print"):
+            return installer.process_device("serial", "termux.apk", "setup.sh"), typed
+
+    def test_types_again_when_termux_dropped_the_input(self):
+        result, typed = self.process(2)
+        self.assertIn("OK - ", result)
+        self.assertEqual(len(typed), 2)
+
+    def test_lost_input_fails_instead_of_waiting_for_a_status(self):
+        result, typed = self.process(99)
+        self.assertIn("FAILED - Setup did not start", result)
+        self.assertEqual(len(typed), installer.LAUNCH_ATTEMPTS)
+
+    def test_store_termux_types_once_and_is_not_reported_as_ok(self):
+        result, typed = self.process(99, inspectable=False)
+        self.assertIn("UNVERIFIED", result)
+        self.assertEqual(len(typed), 1)
+
+    def test_setup_failure_is_reported(self):
+        result, _ = self.process(1, status="failed:no space")
+        self.assertIn("FAILED - no space", result)
+
+    def test_termux_addon_alone_is_not_termux(self):
+        for stdout, expected in (("package:com.termux.api\n", False), ("package:com.termux\n", True)):
+            with mock.patch.object(installer, "run_subprocess", return_value=mock.Mock(stdout=stdout)):
+                self.assertEqual(installer.is_termux_installed("serial"), expected)
+
+
+class DownloadTests(unittest.TestCase):
+    def fetch(self, asset):
+        body = io.BytesIO(json.dumps({"assets": [asset]}).encode())
+        with mock.patch.object(installer.urllib.request, "urlopen", return_value=body):
+            return installer.fetch_termux_apk()
+
+    def test_apk_comes_with_its_published_checksum(self):
+        asset = {"name": APK, "browser_download_url": URL, "digest": "sha256:" + "a" * 64}
+        self.assertEqual(self.fetch(asset), (URL, APK, "a" * 64))
+
+    def test_apk_without_checksum_or_from_elsewhere_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "no SHA-256"):
+            self.fetch({"name": APK, "browser_download_url": URL})
+        with self.assertRaisesRegex(RuntimeError, "Unexpected"):
+            self.fetch({"name": APK, "browser_download_url": "https://example.com/" + APK, "digest": "sha256:" + "a" * 64})
+
+    def test_tampered_download_is_discarded(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("builtins.print"):
+            path = os.path.join(tmp, "termux.apk")
+            with mock.patch.object(installer.urllib.request, "urlopen", return_value=io.BytesIO(b"tampered")):
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                    installer.download_file(URL, path, "a" * 64)
+            self.assertFalse(os.path.exists(path))
+            with mock.patch.object(installer.urllib.request, "urlopen", return_value=io.BytesIO(b"good")):
+                installer.download_file(URL, path, hashlib.sha256(b"good").hexdigest())
+            self.assertTrue(os.path.exists(path))
+
+
+@unittest.skipUnless(BASH, "bash is not available")
+class SyntaxTests(unittest.TestCase):
+    def test_setup_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "setup.sh").write_text(installer.TERMUX_SETUP_SCRIPT, encoding="utf-8", newline="\n")
+            result = subprocess.run([BASH, "-n", "./setup.sh"], cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
