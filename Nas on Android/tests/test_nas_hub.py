@@ -68,10 +68,32 @@ class HubShellTests(unittest.TestCase):
 
     def run_hub(self, code, stdin=""):
         script = 'export HOME="$PWD/home"\n. ./lib.sh\n' + STUBS + code
-        (Path(self.tmp.name) / "test.sh").write_text(script, encoding="utf-8", newline="\n")
-        result = subprocess.run([BASH, "./test.sh"], cwd=self.tmp.name, input=stdin.encode(),  # bytes: no CRLF on Windows
-                                capture_output=True, timeout=120)
-        return (result.stdout + result.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
+        root = Path(self.tmp.name)
+        (root / "test.sh").write_text(script, encoding="utf-8", newline="\n")
+        # Output goes to a file, not a pipe: a fake server left running would keep a pipe
+        # open and block the timeout forever (seen on Windows, 2026-12-18).
+        out_path = root / "out.txt"
+        timed_out, leftovers = False, []
+        try:
+            with open(out_path, "wb") as out:
+                trace = ["-x"] if os.environ.get("NAS_TEST_TRACE") else []
+                subprocess.run([BASH, *trace, "./test.sh"], cwd=root, input=stdin.encode(),  # bytes: no CRLF on Windows
+                               stdout=out, stderr=subprocess.STDOUT, timeout=120)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        finally:
+            pids = root / "home" / "fake-pids"
+            if pids.exists():
+                leftovers = subprocess.run([BASH, "-c", 'for p in $(cat home/fake-pids); do c=$(tr "\\0" " " < /proc/$p/cmdline 2>/dev/null); '
+                                            'kill "$p" 2>/dev/null && echo "$p:${c##*/}"; done'],
+                                           cwd=root, capture_output=True, text=True, timeout=30).stdout.splitlines()
+                pids.unlink()
+        text = out_path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+        if os.environ.get("NAS_TEST_DUMP"):  # debug aid: keep the whole output of the last run
+            Path(os.environ["NAS_TEST_DUMP"]).write_text(text, encoding="utf-8")
+        self.assertFalse(timed_out, "test script timed out; output:\n" + text[-3000:])
+        self.assertEqual(leftovers, [], "fake webdav processes were left running; output:\n" + text[-3000:])
+        return text
 
     def test_syntax(self):
         result = subprocess.run([BASH, "-n", "./lib.sh"], cwd=self.tmp.name, capture_output=True, text=True, timeout=60)
@@ -115,8 +137,7 @@ ensure_password_hashes; echo "rc=$?"
 [ "$UPLOADER_HASH" = "$(hash_password upload123)" ] && echo DEFAULT-KEPT
 show_credentials
 echo "pass-lines=$(grep -c PASS= "$RUNTIME_ENV")"; echo "plain=$(grep -c mine-own-pw "$RUNTIME_ENV")"
-grep -l mine-own-pw "$LEGACY_BACKUP_DIR"/*
-drop_legacy_backup; [ -d "$LEGACY_BACKUP_DIR" ] || echo BACKUP-GONE''')
+''')
         self.assertIn("needs the update", out)
         self.assertIn("start-rc=1", out)
         self.assertIn("rc=0", out)
@@ -127,9 +148,108 @@ drop_legacy_backup; [ -d "$LEGACY_BACKUP_DIR" ] || echo BACKUP-GONE''')
         self.assertNotIn("admin / ", out)  # the user's own password is not echoed
         self.assertIn("pass-lines=0", out)
         self.assertIn("plain=0", out)
-        self.assertIn("pre-hash-backup/runtime.env", out)
-        self.assertIn("pre-hash-backup/webdav.yaml", out)
-        self.assertIn("BACKUP-GONE", out)
+
+    # A running webdav 5 NAS with the user's own password, and a fake 6.0.0 to update to.
+    # LIVE and TRIAL are what the installed and the trial server answer without a login.
+    UPDATE = LEGACY + r'''
+mv "$DUFS_BIN" "$HOME/v6"
+printf '%s\n' '[ "$1" = -c ] || exit 0' 'echo $$ >> "$HOME/fake-pids"; while :; do sleep 1; done' >> "$HOME/v6"
+printf '#!/bin/sh\n[ "$1" = version ] && { echo 5.18.1; exit; }\necho $$ >> "$HOME/fake-pids"; while :; do sleep 1; done\n' > "$DUFS_BIN"; chmod 755 "$DUFS_BIN"
+printf 'address: 0.0.0.0\nport: 8080\ndirectory: %s\n' "$NAS_ROOT" > "$HOME/c"; cat "$DUFS_CONFIG" >> "$HOME/c"; mv "$HOME/c" "$DUFS_CONFIG"
+DUFS_VERSION=5.18.1; save_runtime; mkdir -p "$NAS_ROOT"; echo keep > "$NAS_ROOT/file"
+ensure_base_packages() { :; }; ensure_termux_storage_access() { :; }
+install_dufs() { cp "$HOME/v6" "$DUFS_BIN"; DUFS_VERSION="$WEBDAV_VERSION"; }
+LIVE=401; TRIAL=401
+login_probe() { case "$1" in *:8080/) printf "$LIVE" ;; *) [ -f "$UPDATE_DIR/trial.pid" ] && printf "$TRIAL" || printf 000 ;; esac; }
+update() { install_or_reinstall_nas <<< y; echo "update-rc=$?"; }
+report() {
+    load_runtime; echo "bin=$(installed_webdav_version) saved=$DUFS_VERSION file=$(cat "$NAS_ROOT/file")"
+    nas_is_running && echo "nas=up" || echo "nas=down"
+    [ -d "$UPDATE_DIR" ] && echo LEFTOVER; grep -rl mine-own-pw "$BASE_DIR" | sed 's/^/PLAIN /'
+    stop_nas >/dev/null
+}
+start_nas; V5_PID=$(cat "$DUFS_PID_FILE")
+'''
+
+    def assert_old_nas(self, out, running=True):
+        self.assertIn("bin=5.18.1 saved=5.18.1 file=keep", out)
+        self.assertIn("nas=up" if running else "nas=down", out)
+        self.assertNotIn("LEFTOVER", out)
+        self.assertIn("PLAIN", out)  # the old version needs its old config
+
+    def test_update_migrates_a_running_webdav5(self):
+        out = self.run_hub(self.UPDATE + '''update
+load_runtime; [ "$ADMIN_HASH" = "$(hash_password mine-own-pw)" ] && echo LOGIN-KEPT; report''')
+        self.assertIn("old webdav version", out)
+        self.assertIn("update-rc=0", out)
+        self.assertIn("LOGIN-KEPT", out)
+        self.assertIn("bin=6.0.0 saved=6.0.0 file=keep", out)
+        self.assertIn("nas=up", out)
+        self.assertNotIn("PLAIN", out)
+        self.assertNotIn("LEFTOVER", out)
+
+    def test_update_leaves_a_stopped_nas_stopped(self):
+        out = self.run_hub(self.UPDATE + "stop_nas; update; report")
+        self.assertIn("update-rc=0", out)
+        self.assertIn("nas=down", out)
+        self.assertIn("bin=6.0.0", out)
+
+    def test_failed_download_or_trial_never_touches_the_running_nas(self):
+        for fault in ("install_dufs() { return 1; }", "TRIAL=200", "TRIAL=000"):
+            out = self.run_hub(self.UPDATE + fault + '''; update
+[ "$(cat "$DUFS_PID_FILE")" = "$V5_PID" ] && echo SAME-PROCESS; report''')
+            self.assertIn("update-rc=1", out, fault)
+            self.assertIn("SAME-PROCESS", out, fault)
+            self.assertNotIn("New passwords", out, fault)
+            self.assert_old_nas(out)
+
+    def test_new_version_without_login_is_rolled_back(self):
+        out = self.run_hub(self.UPDATE + "LIVE=200; update; report")
+        self.assertIn("update-rc=1", out)
+        self.assertIn("could not take over", out)
+        self.assertIn("previous NAS version", out)
+        self.assert_old_nas(out)
+
+    def test_interrupted_update_is_undone_or_finished_on_next_start(self):
+        # Cut off before the swap, between the swapped files, and after the new NAS had started.
+        for cut in ("set_update_phase() { exit 9; }",
+                    'mv() { command mv "$@"; case "$*" in *new/webdav.yaml*) exit 9 ;; esac; }',
+                    "wait_for_login() { [ -f \"$UPDATE_DIR/trial.pid\" ] && return 0; exit 9; }"):
+            out = self.run_hub(self.UPDATE + f"( {cut}; update ); echo CUT; ( main_menu < /dev/null ); report")
+            self.assertNotIn("update-rc", out, cut)
+            self.assert_old_nas(out.split("CUT")[1])
+        out = self.run_hub(self.UPDATE + "( finish_update() { exit 9; }; update ); echo CUT; ( main_menu < /dev/null ); report")
+        done = out.split("CUT")[1]
+        self.assertIn("bin=6.0.0", done)
+        self.assertIn("nas=up", done)
+        self.assertNotIn("PLAIN", done)
+        self.assertNotIn("LEFTOVER", done)
+
+    def test_interrupted_undo_is_repeated(self):
+        out = self.run_hub(self.UPDATE + '''
+( wait_for_login() { [ -f "$UPDATE_DIR/trial.pid" ] && return 0; exit 9; }; update )
+( mv() { command mv "$@"; exit 9; }; recover_update ); echo CUT; ( main_menu < /dev/null ); report''')
+        self.assert_old_nas(out.split("CUT")[1])
+
+    def test_failed_first_install_leaves_nothing_half_installed(self):
+        out = self.run_hub(self.UPDATE + '''stop_nas; rm -f "$DUFS_BIN" "$DUFS_CONFIG"; LIVE=000; update
+[ -e "$DUFS_BIN" ] || [ -e "$DUFS_CONFIG" ] && echo HALF; nas_is_running && echo UP; stop_nas''')
+        self.assertIn("update-rc=1", out)
+        self.assertNotIn("HALF", out)
+        self.assertNotIn("UP\n", out)
+
+    def test_update_of_another_session_is_left_alone(self):
+        out = self.run_hub(self.UPDATE + '''
+bash -c 'while :; do sleep 1; done' & other=$!
+mkdir -p "$UPDATE_DIR"; echo "$other $(process_start "$other")" > "$UPDATE_DIR/owner"
+update; [ -f "$UPDATE_DIR/owner" ] && echo UNTOUCHED; kill "$other"; stop_nas''')
+        self.assertIn("another Termux session", out)
+        self.assertIn("update-rc=1", out)
+        self.assertIn("UNTOUCHED", out)
+
+    def test_tunnel_refuses_a_running_webdav5(self):
+        out = self.run_hub(self.UPDATE + "ensure_cloudflared() { echo WOULD-PUBLISH; return 1; }; start_tunnel; stop_nas")
+        self.assert_refused(out, "is not installed")
 
     def test_password_change_stores_only_the_hash(self):
         out = self.run_hub('ensure_password_hashes; edit_password; echo "plain=$(grep -c my-new-password "$RUNTIME_ENV")"',

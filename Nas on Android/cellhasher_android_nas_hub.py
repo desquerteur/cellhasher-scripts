@@ -36,7 +36,7 @@ SCRIPT_META = {
     "description": "Interactive Android NAS management hub for Cellhasher. Installs and manages a small multi-user WebDAV NAS in Termux, supports tunnel access, and syncs with external datakeeper targets.",
     "category": "Storage",
     "type": "python",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "author": "Cellhasher Team",
     "difficulty": "Advanced",
     "estimatedTime": "10-20 min",
@@ -73,6 +73,7 @@ TUNNEL_LOG_FILE="$LOG_DIR/tunnel.log"
 TUNNEL_STATUS_FILE="$STATE_DIR/tunnel.status"
 TUNNEL_TOOL_FILE="$STATE_DIR/tunnel.tool"
 APPLIED_FILE="$STATE_DIR/webdav.applied"
+UPDATE_DIR="$BASE_DIR/update"
 # Pinned on purpose: webdav 6 changed its config format and broke "latest" installs.
 WEBDAV_VERSION="6.0.0"
 
@@ -192,20 +193,15 @@ show_credentials() {
     fi
 }
 
+# Left behind only by an interrupted update with hub version 1.1.0.
 LEGACY_BACKUP_DIR="$STATE_DIR/pre-hash-backup"
 
 # Turns every login into a bcrypt hash. An existing install keeps its own
 # passwords; a well-known default (admin123, ...) or a missing one is replaced
-# by a random password shown once. The old plain-text files are kept in
-# LEGACY_BACKUP_DIR until the NAS has started with the new config.
+# by a random password shown once. The old files stay in UPDATE_DIR/old until
+# the NAS has answered with the new config.
 ensure_password_hashes() {
     local role user plain hash_var hash changed=0
-    if legacy_passwords_present && [ ! -d "$LEGACY_BACKUP_DIR" ]; then
-        mkdir -p "$LEGACY_BACKUP_DIR" && chmod 700 "$LEGACY_BACKUP_DIR"
-        cp -p "$RUNTIME_ENV" "$LEGACY_BACKUP_DIR/runtime.env" 2>/dev/null
-        [ -f "$DUFS_CONFIG" ] && cp -p "$DUFS_CONFIG" "$LEGACY_BACKUP_DIR/webdav.yaml"
-        chmod 600 "$LEGACY_BACKUP_DIR"/* 2>/dev/null
-    fi
     for role in ADMIN UPLOADER VIEWER; do
         hash_var="${role}_HASH"
         valid_hash "${!hash_var}" && continue
@@ -234,9 +230,11 @@ drop_legacy_backup() {
 
 save_runtime() {
     ensure_base_dirs
-    : > "$RUNTIME_ENV"
-    chmod 600 "$RUNTIME_ENV" 2>/dev/null || true
-    cat > "$RUNTIME_ENV" <<EOF
+    # Written next to the file and renamed, so an interruption cannot lose the logins.
+    local tmp="$RUNTIME_ENV.tmp"
+    : > "$tmp" || return 1
+    chmod 600 "$tmp" 2>/dev/null || true
+    cat > "$tmp" <<EOF || return 1
 NAS_PORT='$(safe_value "$NAS_PORT")'
 NAS_BIND='$(safe_value "$NAS_BIND")'
 NAS_ROOT='$(safe_value "$NAS_ROOT")'
@@ -261,12 +259,13 @@ EOF
     # Plain-text passwords of an install that is not migrated yet stay until
     # ensure_password_hashes has replaced them; they are never written anew.
     if legacy_passwords_present; then
-        cat >> "$RUNTIME_ENV" <<EOF
+        cat >> "$tmp" <<EOF || return 1
 ADMIN_PASS='$(safe_value "$ADMIN_PASS")'
 UPLOADER_PASS='$(safe_value "$UPLOADER_PASS")'
 VIEWER_PASS='$(safe_value "$VIEWER_PASS")'
 EOF
     fi
+    mv -f "$tmp" "$RUNTIME_ENV"
 }
 
 ensure_storage_layout() {
@@ -562,20 +561,22 @@ install_dufs() {
         cecho "31" "webdav download does not match its SHA-256 and was discarded."
         return 1
     fi
-    echo "[4/4] Unpacking and installing webdav..."
+    echo "[4/4] Unpacking and testing webdav..."
     tar -xzf "$archive_path" -C "$extract_dir" >> "$INSTALL_LOG_FILE" 2>&1 || { cecho "31" "Failed to unpack webdav."; return 1; }
     webdav_path=$(find "$extract_dir" -type f -name webdav | head -n1)
     if [ -z "$webdav_path" ]; then cecho "31" "webdav binary was not found after unpacking."; return 1; fi
     cp "$webdav_path" "$DUFS_BIN" || { cecho "31" "Could not install the webdav binary."; return 1; }
     chmod 755 "$DUFS_BIN"
     rm -rf "$extract_dir" "$archive_path"
-    if ! "$DUFS_BIN" version >/dev/null 2>&1; then
-        cecho "31" "webdav installed but does not run on this device."
+    local probe_output probe_rc
+    probe_output=$("$DUFS_BIN" version 2>&1); probe_rc=$?
+    printf '[%s] webdav version check (rc=%s): %s\n' "$(date '+%F %T')" "$probe_rc" "$probe_output" >> "$INSTALL_LOG_FILE"
+    if [ "$probe_rc" -ne 0 ]; then
+        cecho "31" "webdav installed but does not run on this device (exit code $probe_rc)."
+        printf '%s\n' "$probe_output" | tail -n 10
         return 1
     fi
     DUFS_VERSION="$WEBDAV_VERSION"
-    save_runtime
-    cecho "32" "webdav $WEBDAV_VERSION installed."
 }
 
 # webdav 6 only accepts bcrypt hashes. The password goes in through stdin
@@ -609,9 +610,10 @@ write_dufs_config() {
         return 1
     fi
     ensure_storage_layout
-    : > "$DUFS_CONFIG"
-    chmod 600 "$DUFS_CONFIG" 2>/dev/null || true
-    cat > "$DUFS_CONFIG" <<EOF
+    local tmp="$DUFS_CONFIG.tmp"
+    : > "$tmp" || return 1
+    chmod 600 "$tmp" 2>/dev/null || true
+    cat > "$tmp" <<EOF || return 1
 address: '$(yaml_value "$NAS_BIND")'
 port: $NAS_PORT
 directory: '$(yaml_value "$NAS_ROOT")'
@@ -644,6 +646,145 @@ users:
       - path: '/users/$(yaml_value "$VIEWER_USER")/'
         permissions: R
 EOF
+    mv -f "$tmp" "$DUFS_CONFIG"
+}
+
+# --- Update: staged next to the running NAS, tried out, swapped, undone on failure ---
+# UPDATE_DIR/new    new program, config and settings, not used by the running NAS
+# UPDATE_DIR/old    the files that were live before the swap
+# UPDATE_DIR/phase  missing: nothing live was changed yet; swapping: undo from old;
+#                   verified: the new NAS answered, only old is left to delete
+# UPDATE_DIR/owner  PID and start time of the hub session doing the update
+
+process_start() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
+
+update_owned_elsewhere() {
+    local pid start
+    [ -f "$UPDATE_DIR/owner" ] || return 1
+    read -r pid start < "$UPDATE_DIR/owner" || return 1
+    [ "$pid" != "$$" ] && [ -n "$start" ] && [ "$(process_start "$pid")" = "$start" ]
+}
+
+claim_update() {
+    local claim="$UPDATE_DIR.$$"
+    rm -rf -- "$claim"
+    mkdir -p "$claim" && chmod 700 "$claim" && echo "$$ $(process_start "$$")" > "$claim/owner" \
+        && mv -T "$claim" "$UPDATE_DIR"
+}
+
+set_update_phase() {
+    sync 2>/dev/null
+    echo "$1" > "$UPDATE_DIR/phase.tmp" && mv -f "$UPDATE_DIR/phase.tmp" "$UPDATE_DIR/phase"
+}
+
+launch_webdav() {
+    nohup "$1" -c "$2" >> "$DUFS_LOG_FILE" 2>&1 &
+    echo $! > "$3"
+}
+
+# True once the process answers a request without a login with 401.
+wait_for_login() {
+    local address="$1" pid="$2" try
+    for try in 1 2 3 4 5 6 7 8 9 10; do
+        kill -0 "$pid" 2>/dev/null || return 1
+        if [ "$(login_probe "http://$address/")" = "401" ]; then
+            kill -0 "$pid" 2>/dev/null
+            return
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+nas_probe_address() {
+    case "$NAS_BIND" in ""|0.0.0.0|::) printf '127.0.0.1:%s' "$NAS_PORT" ;; *) printf '%s:%s' "$NAS_BIND" "$NAS_PORT" ;; esac
+}
+
+# Starts the new version with the new logins on a free local port.
+trial_run() {
+    local DUFS_CONFIG="$UPDATE_DIR/trial.yaml" NAS_BIND="127.0.0.1" NAS_PORT="" port pid rc=0
+    for port in 18081 18082 18083 18084 18085; do
+        if [ "$(login_probe "http://127.0.0.1:$port/")" = "000" ]; then NAS_PORT="$port"; break; fi
+    done
+    [ -n "$NAS_PORT" ] || { echo "No free local port for the trial run."; return 1; }
+    write_dufs_config || return 1
+    launch_webdav "$DUFS_BIN" "$DUFS_CONFIG" "$UPDATE_DIR/trial.pid"
+    pid=$(cat "$UPDATE_DIR/trial.pid")
+    wait_for_login "127.0.0.1:$port" "$pid" || rc=1
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    rm -f "$UPDATE_DIR/trial.pid" "$DUFS_CONFIG"
+    return "$rc"
+}
+
+# The shared helpers work on these three paths; here they point to the staged copies.
+stage_update() {
+    local DUFS_BIN="$UPDATE_DIR/new/webdav" DUFS_CONFIG="$UPDATE_DIR/new/webdav.yaml" RUNTIME_ENV="$UPDATE_DIR/new/runtime.env"
+    mkdir -p "$UPDATE_DIR/new" || return 1
+    install_dufs || return 1
+    ensure_password_hashes || return 1
+    LAST_INSTALL_AT=$(date '+%F %T')
+    write_dufs_config && save_runtime || return 1
+    echo "Trying out the new version on a local port..."
+    trial_run || { cecho "31" "The new version did not answer with a login request."; return 1; }
+}
+
+swap_update() {
+    local old="$UPDATE_DIR/old" new="$UPDATE_DIR/new" live
+    mkdir -p "$old" || return 1
+    for live in "$DUFS_BIN" "$DUFS_CONFIG" "$RUNTIME_ENV"; do
+        [ ! -f "$live" ] || cp -p "$live" "$old/" || return 1
+    done
+    if nas_is_running; then : > "$old/was-running" || return 1; fi
+    set_update_phase swapping || return 1
+    stop_nas >/dev/null 2>&1
+    mv -f "$new/webdav" "$DUFS_BIN" && mv -f "$new/webdav.yaml" "$DUFS_CONFIG" \
+        && mv -f "$new/runtime.env" "$RUNTIME_ENV" || return 1
+    start_nas || return 1
+    wait_for_login "$(nas_probe_address)" "$(cat "$DUFS_PID_FILE" 2>/dev/null)"
+}
+
+# Can itself be interrupted and repeated: old stays until every file is back.
+undo_update() {
+    local old="$UPDATE_DIR/old" live name restart=0
+    stop_nas >/dev/null 2>&1
+    for live in "$DUFS_BIN" "$DUFS_CONFIG" "$RUNTIME_ENV"; do
+        name="${live##*/}"
+        if [ -f "$old/$name" ]; then
+            cp -p "$old/$name" "$live.tmp" && mv -f "$live.tmp" "$live" \
+                || { cecho "31" "Could not restore $name. The old files are in $old; free some space and open the hub again."; return 1; }
+        else
+            rm -f "$live"
+        fi
+    done
+    rm -f "$APPLIED_FILE"
+    [ -f "$old/was-running" ] && restart=1
+    rm -rf -- "$UPDATE_DIR"
+    NEW_CREDENTIALS=""
+    load_runtime
+    if tunnel_is_running; then stop_tunnel; fi
+    cecho "33" "The previous NAS version, its settings and logins are back. Your files were not touched."
+    if [ "$restart" -eq 1 ]; then start_nas; fi
+}
+
+finish_update() {
+    rm -rf -- "$UPDATE_DIR"
+    drop_legacy_backup
+}
+
+# Cleans up after an update that was cut off (Termux closed, reboot, error).
+recover_update() {
+    local pid
+    [ -d "$UPDATE_DIR" ] || return 0
+    if update_owned_elsewhere; then cecho "33" "An update is running in another Termux session."; return 1; fi
+    pid=$(cat "$UPDATE_DIR/trial.pid" 2>/dev/null)
+    if [ -n "$pid" ] && pid_runs "$pid" webdav; then kill "$pid" 2>/dev/null; fi
+    case "$(cat "$UPDATE_DIR/phase" 2>/dev/null)" in
+        swapping) cecho "33" "The last update did not finish. Going back to the previous version..."; undo_update ;;
+        verified) finish_update ;;
+        *) rm -rf -- "$UPDATE_DIR"; NEW_CREDENTIALS=""; load_runtime
+           cecho "33" "The update was not applied; the installed NAS was not changed." ;;
+    esac
 }
 
 install_or_reinstall_nas() {
@@ -664,19 +805,43 @@ install_or_reinstall_nas() {
         return 1
     fi
     ensure_termux_storage_access || true
-    if nas_is_running; then stop_nas >/dev/null 2>&1; fi
-    install_dufs || {
-        [ -f "$INSTALL_LOG_FILE" ] && tail -n 40 "$INSTALL_LOG_FILE"
+    recover_update || return 1
+    load_runtime
+    claim_update || { cecho "31" "Could not prepare the update. Is the storage full?"; return 1; }
+    if ! stage_update; then
+        tail -n 20 "$INSTALL_LOG_FILE" 2>/dev/null
+        recover_update
         return 1
-    }
-    echo "Writing WebDAV NAS config and folders..."
-    ensure_password_hashes || return 1
-    write_dufs_config || return 1
-    LAST_INSTALL_AT=$(date '+%F %T')
-    save_runtime
-    cecho "32" "NAS installed or refreshed with webdav."
+    fi
+    echo "Switching to the new version..."
+    if ! swap_update; then
+        cecho "31" "The new version could not take over."
+        recover_update
+        return 1
+    fi
+    local keep_stopped=0
+    if [ -f "$UPDATE_DIR/old/webdav" ] && [ ! -f "$UPDATE_DIR/old/was-running" ]; then keep_stopped=1; fi
+    set_update_phase verified
+    finish_update
+    cecho "32" "NAS installed or refreshed with webdav $WEBDAV_VERSION."
+    if [ "$keep_stopped" -eq 1 ]; then stop_nas >/dev/null; echo "It was stopped before the update and stays stopped."; fi
     echo ""
     show_credentials
+}
+
+installed_webdav_version() { "$DUFS_BIN" version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n1; }
+
+# A webdav 5 install still works with its old config. It may run in the LAN until
+# it is updated; the tunnel stays refused for it.
+start_previous_nas() {
+    if nas_is_running; then cecho "33" "NAS is already running."; return 0; fi
+    rm -f "$APPLIED_FILE"
+    launch_webdav "$DUFS_BIN" "$DUFS_CONFIG" "$DUFS_PID_FILE"
+    sleep 3
+    if ! nas_is_running; then cecho "31" "The old NAS version did not start."; tail -n 15 "$DUFS_LOG_FILE"; return 1; fi
+    command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1
+    cecho "32" "NAS started with the old webdav version."
+    cecho "33" "Its passwords are still stored in plain text. Use 'Install or reinstall NAS' to update; files and logins are kept."
 }
 
 start_nas() {
@@ -686,6 +851,9 @@ start_nas() {
         return 1
     fi
     if ! webdav_current || ! password_hashes_valid || legacy_passwords_present; then
+        if nas_config_valid; then
+            case "$(installed_webdav_version)" in 5.*) start_previous_nas; return ;; esac
+        fi
         cecho "33" "This NAS needs the update to webdav $WEBDAV_VERSION with hashed passwords."
         cecho "33" "Use 'Install or reinstall NAS': your files and passwords are kept."
         return 1
@@ -708,15 +876,14 @@ start_nas() {
         return 1
     fi
     clear_log_if_huge "$DUFS_LOG_FILE"
-    nohup "$DUFS_BIN" -c "$DUFS_CONFIG" >> "$DUFS_LOG_FILE" 2>&1 &
-    echo $! > "$DUFS_PID_FILE"
+    launch_webdav "$DUFS_BIN" "$DUFS_CONFIG" "$DUFS_PID_FILE"
     settings_fingerprint > "$APPLIED_FILE"
     sleep 3
     if nas_is_running; then
         # Without a wake lock Android suspends the NAS once the screen is off.
         command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1
         cecho "32" "NAS started."
-        if [ "$(login_probe "http://127.0.0.1:$NAS_PORT/")" = "401" ]; then drop_legacy_backup; fi
+        if [ "$(login_probe "http://$(nas_probe_address)/")" = "401" ]; then drop_legacy_backup; fi
         local ip_addr
         ip_addr=$(get_device_ip)
         if [ "$ip_addr" != "Unknown" ]; then
@@ -1168,6 +1335,7 @@ resume_nas() {
 
 main_menu() {
     load_runtime
+    recover_update
     resume_nas
     while true; do
         dashboard_header
