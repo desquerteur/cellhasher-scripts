@@ -138,6 +138,7 @@ load_state() {
     MC_VERSION=""
     RAM_GB="2"
     SERVER_JAR="server.jar"
+    JAVA_MAJOR=""
 
     if [ -f "$STATE_FILE" ]; then
         # shellcheck disable=SC1090
@@ -145,6 +146,13 @@ load_state() {
     fi
 
     sync_state_with_installation
+    # A state saved before the version check existed may hold anything; never use it as a version.
+    if [ -n "$MC_VERSION" ] && ! is_valid_minecraft_version "$MC_VERSION"; then
+        MC_VERSION=""
+    fi
+    if ! printf '%s' "$JAVA_MAJOR" | grep -Eq '^[0-9]+$'; then
+        JAVA_MAJOR="$(fallback_java_major "$MC_VERSION")"
+    fi
 }
 
 save_state() {
@@ -153,6 +161,7 @@ SERVER_TYPE="$SERVER_TYPE"
 MC_VERSION="$MC_VERSION"
 RAM_GB="$RAM_GB"
 SERVER_JAR="$SERVER_JAR"
+JAVA_MAJOR="$JAVA_MAJOR"
 EOF
 }
 
@@ -284,7 +293,79 @@ ensure_packages() {
     line
     pkg update -y || true
     yes '' | pkg upgrade -y 2>/dev/null || true
-    pkg install -y openjdk-21 curl jq unzip tar git openssh
+    # Java comes later, once the Minecraft version (and so the Java it needs) is known.
+    pkg install -y curl jq unzip tar git openssh
+}
+
+fallback_java_major() {
+    # Used only when Mojang's version data cannot be read: year-based releases (26.x, since 2026)
+    # need Java 25, the 1.x line up to 1.21.11 runs on Java 21.
+    case "$1" in
+        ""|1.*) printf '21' ;;
+        *) printf '25' ;;
+    esac
+}
+
+java_major_for_version() {
+    # The Java major the chosen Minecraft version needs, from Mojang's own version JSON.
+    local version="$1" version_url major
+    version_url=$(fetch_minecraft_version_manifest 2>/dev/null | jq -r --arg version "$version" '.versions[] | select(.id == $version) | .url' 2>/dev/null | head -n1)
+    if [ -n "$version_url" ]; then
+        major=$(curl -fsSL "$version_url" 2>/dev/null | jq -r '.javaVersion.majorVersion // empty' 2>/dev/null)
+    fi
+    if ! printf '%s' "$major" | grep -Eq '^[0-9]+$'; then
+        major="$(fallback_java_major "$version")"
+    fi
+    # Termux ships OpenJDK 17, 21 and 25; older Minecraft releases run on 21.
+    if [ "$major" -le 21 ]; then
+        printf '21'
+    else
+        printf '25'
+    fi
+}
+
+java_bin_for() {
+    # With several JDKs installed, plain `java` follows Termux's alternatives (21 wins over 25),
+    # so the hub always calls the JDK it installed for this server by its full path.
+    local candidate="$PREFIX/lib/jvm/java-$1-openjdk/bin/java"
+    if [ -x "$candidate" ]; then
+        printf '%s' "$candidate"
+    else
+        command -v java 2>/dev/null || printf 'java'
+    fi
+}
+
+ensure_java() {
+    local major="$1"
+    if [ ! -x "$PREFIX/lib/jvm/java-${major}-openjdk/bin/java" ]; then
+        cecho "36" "Installing OpenJDK ${major} (needed by Minecraft ${MC_VERSION})"
+        pkg install -y "openjdk-${major}" || {
+            cecho "31" "Could not install openjdk-${major}."
+            return 1
+        }
+    fi
+    JAVA_MAJOR="$major"
+    JAVA_BIN="$(java_bin_for "$major")"
+}
+
+verify_download_checksum() {
+    # verify_download_checksum <sha1|sha256> <file> <expected hex>
+    local algorithm="$1" file="$2" expected actual
+    expected=$(printf '%s' "$3" | tr 'A-F' 'a-f')
+    local length=64
+    [ "$algorithm" = "sha1" ] && length=40
+    if ! printf '%s' "$expected" | grep -Eq "^[0-9a-f]{${length}}\$"; then
+        cecho "31" "The download source published no usable ${algorithm} checksum; refusing the file."
+        rm -f "$file"
+        return 1
+    fi
+    actual=$("${algorithm}sum" "$file" 2>/dev/null | awk '{print $1}')
+    if [ "$actual" != "$expected" ]; then
+        cecho "31" "${algorithm} mismatch for $(basename "$file"); download discarded."
+        rm -f "$file"
+        return 1
+    fi
+    cecho "32" "${algorithm} checksum verified."
 }
 
 prompt_server_type() {
@@ -299,8 +380,8 @@ prompt_server_type() {
         echo "4. Bukkit (BuildTools / CraftBukkit)"
         printf '\nSelect [1-4]: '
         read -r choice || {
-            choice=""
-            continue
+            echo
+            return 1
         }
         case "$choice" in
             1) SERVER_TYPE="paper"; return ;;
@@ -316,8 +397,15 @@ get_latest_release_version() {
 }
 
 is_valid_minecraft_version() {
+    # Release ids only: the 1.x line (1.21.11 was its last) and the year-based ones from 2026 (26.1, 26.4.1).
+    # The id also ends up in the saved state and the start script, so nothing else may pass.
     local version="$1"
-    printf '%s' "$version" | grep -Eq '^1\.[0-9]+(\.[0-9]+)?$'
+    printf '%s' "$version" | grep -Eq '^(1|[2-9][0-9])\.[0-9]+(\.[0-9]+)?$'
+}
+
+version_is_older() {
+    # version_is_older A B: true when release A is older than release B.
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$1" ]
 }
 
 fetch_minecraft_version_manifest() {
@@ -381,13 +469,19 @@ prompt_minecraft_version() {
             save_state
         fi
     fi
-    printf '\nMinecraft version [%s=%s, press ENTER for %s]: ' "$prompt_label" "$prompt_default" "$prompt_default"
-    read -r requested_version || requested_version=""
-    if [ -z "$requested_version" ]; then
-        MC_VERSION="$prompt_default"
-    else
-        MC_VERSION="$requested_version"
-    fi
+    while true; do
+        printf '\nMinecraft version [%s=%s, press ENTER for %s]: ' "$prompt_label" "$prompt_default" "$prompt_default"
+        read -r requested_version || requested_version=""
+        if [ -z "$requested_version" ]; then
+            MC_VERSION="$prompt_default"
+            return
+        fi
+        if is_valid_minecraft_version "$requested_version"; then
+            MC_VERSION="$requested_version"
+            return
+        fi
+        cecho "33" "Enter a release version such as 26.4.1 or 1.21.11."
+    done
 }
 
 prompt_ram() {
@@ -418,8 +512,9 @@ get_memory_flags() {
 }
 
 write_start_script() {
-    local min_mb max_mb
+    local min_mb max_mb java_bin
     read -r min_mb max_mb <<< "$(get_memory_flags)"
+    java_bin="$(java_bin_for "$JAVA_MAJOR")"
 
 cat > "$START_SCRIPT" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
@@ -431,6 +526,8 @@ MC_VERSION_VALUE="${MC_VERSION}"
 SERVER_JAR="${SERVER_JAR}"
 MIN_MB="${min_mb}"
 MAX_MB="${max_mb}"
+JAVA_REQUIRED="${JAVA_MAJOR}"
+JAVA_BIN="${java_bin}"
 
 get_start_ip() {
     local ip_addr
@@ -446,7 +543,7 @@ get_start_ip() {
 
 get_java_major_version() {
     local version_line version_token major
-    version_line=\$(java -version 2>&1 | head -n1)
+    version_line=\$("\$JAVA_BIN" -version 2>&1 | head -n1)
     version_token=\$(printf '%s' "\$version_line" | sed -n 's/.*version "\(.*\)".*/\1/p')
     if [ -z "\$version_token" ]; then
         return 1
@@ -466,29 +563,29 @@ if [ ! -f "\$SERVER_DIR/\$SERVER_JAR" ]; then
     exit 1
 fi
 
-if ! command -v java >/dev/null 2>&1; then
-    echo "Java is not installed in Termux."
-    echo "Run the install step again to install OpenJDK."
+if ! command -v "\$JAVA_BIN" >/dev/null 2>&1; then
+    echo "Java \$JAVA_REQUIRED is not installed in Termux."
+    echo "Run the install step again to install openjdk-\$JAVA_REQUIRED."
     exit 1
 fi
 
 cd "\$SERVER_DIR"
 SERVER_IP="\$(get_start_ip)"
 JAVA_MAJOR="\$(get_java_major_version || true)"
-if [ -n "\$JAVA_MAJOR" ] && [ "\$JAVA_MAJOR" -lt 21 ]; then
-    echo "Java 21 or newer is required to run this server."
+if [ -n "\$JAVA_MAJOR" ] && [ "\$JAVA_MAJOR" -lt "\$JAVA_REQUIRED" ]; then
+    echo "Java \$JAVA_REQUIRED or newer is required to run Minecraft \$MC_VERSION_VALUE."
     echo "Current Java major version: \$JAVA_MAJOR"
-    echo "Run the install step again to upgrade OpenJDK."
+    echo "Run the install step again to install openjdk-\$JAVA_REQUIRED."
     exit 1
 fi
-if [ "\$SERVER_TYPE_VALUE" = "vanilla" ] && ! printf '%s' "\$MC_VERSION_VALUE" | grep -Eq '^1\\.[0-9]+(\\.[0-9]+)?$'; then
+if [ "\$SERVER_TYPE_VALUE" = "vanilla" ] && ! printf '%s' "\$MC_VERSION_VALUE" | grep -Eq '^(1|[2-9][0-9])\\.[0-9]+(\\.[0-9]+)?$'; then
     echo "Saved Minecraft version looks invalid for Vanilla: \$MC_VERSION_VALUE"
-    echo "Reinstall the server and pick a real Minecraft version such as 1.21.x."
+    echo "Reinstall the server and pick a release version such as 26.4.1 or 1.21.11."
     exit 1
 fi
 echo "Starting ${SERVER_TYPE} ${MC_VERSION} with -Xms\${MIN_MB}M -Xmx\${MAX_MB}M"
 echo "Connect to: \${SERVER_IP}:25565"
-java -Xms\${MIN_MB}M -Xmx\${MAX_MB}M -jar "\$SERVER_JAR" nogui
+"\$JAVA_BIN" -Xms\${MIN_MB}M -Xmx\${MAX_MB}M -jar "\$SERVER_JAR" nogui
 EOF
     chmod +x "$START_SCRIPT"
 }
@@ -523,7 +620,7 @@ apply_mobile_tuning() {
 
 accept_eula() {
     cd "$SERVER_DIR"
-    java -Xms512M -Xmx1024M -jar "$SERVER_JAR" nogui >/dev/null 2>&1 || true
+    "$JAVA_BIN" -Xms512M -Xmx1024M -jar "$SERVER_JAR" nogui >/dev/null 2>&1 || true
     if [ -f "$SERVER_DIR/eula.txt" ]; then
         sed -i 's/eula=false/eula=true/' "$SERVER_DIR/eula.txt"
     else
@@ -533,18 +630,20 @@ accept_eula() {
 }
 
 install_paper() {
-    local builds_json download_url build_channel
+    local builds_json build_json download_url build_channel expected_sha256
     SERVER_JAR="server.jar"
 
     cecho "36" "Installing Paper ${MC_VERSION}"
     builds_json=$(curl -fsSL -H "User-Agent: $USER_AGENT" "https://fill.papermc.io/v3/projects/paper/versions/${MC_VERSION}/builds")
-    download_url=$(printf '%s' "$builds_json" | jq -r 'sort_by(.id) | reverse | first(.[] | select(.channel == "STABLE") | .downloads."server:default".url) // empty')
+    build_json=$(printf '%s' "$builds_json" | jq -c 'sort_by(.id) | reverse | first(.[] | select(.channel == "STABLE" and .downloads."server:default".url != null)) // empty')
     build_channel="STABLE"
 
-    if [ -z "$download_url" ]; then
-        download_url=$(printf '%s' "$builds_json" | jq -r 'sort_by(.id) | reverse | first(.[] | .downloads."server:default".url) // empty')
-        build_channel=$(printf '%s' "$builds_json" | jq -r 'sort_by(.id) | reverse | first(.[] | .channel) // empty')
+    if [ -z "$build_json" ]; then
+        build_json=$(printf '%s' "$builds_json" | jq -c 'sort_by(.id) | reverse | first(.[] | select(.downloads."server:default".url != null)) // empty')
+        build_channel=$(printf '%s' "$build_json" | jq -r '.channel // empty')
     fi
+    download_url=$(printf '%s' "$build_json" | jq -r '.downloads."server:default".url // empty')
+    expected_sha256=$(printf '%s' "$build_json" | jq -r '.downloads."server:default".checksums.sha256 // empty')
 
     if [ -z "$download_url" ]; then
         cecho "31" "No Paper build found for ${MC_VERSION}."
@@ -556,11 +655,12 @@ install_paper() {
     fi
 
     rm -f "$SERVER_DIR/$SERVER_JAR"
-    curl -fL -o "$SERVER_DIR/$SERVER_JAR" "$download_url"
+    curl -fL -o "$SERVER_DIR/$SERVER_JAR" "$download_url" || return 1
+    verify_download_checksum sha256 "$SERVER_DIR/$SERVER_JAR" "$expected_sha256"
 }
 
 install_vanilla() {
-    local manifest_json version_json_url version_json download_url
+    local manifest_json version_json_url version_json download_url expected_sha1
     SERVER_JAR="server.jar"
 
     cecho "36" "Installing Vanilla ${MC_VERSION}"
@@ -574,6 +674,7 @@ install_vanilla() {
 
     version_json=$(curl -fsSL "$version_json_url")
     download_url=$(printf '%s' "$version_json" | jq -r '.downloads.server.url // empty')
+    expected_sha1=$(printf '%s' "$version_json" | jq -r '.downloads.server.sha1 // empty')
 
     if [ -z "$download_url" ]; then
         cecho "31" "No official server download found for ${MC_VERSION}."
@@ -581,7 +682,9 @@ install_vanilla() {
     fi
 
     rm -f "$SERVER_DIR/$SERVER_JAR"
-    curl -fL -o "$SERVER_DIR/$SERVER_JAR" "$download_url"
+    curl -fL -o "$SERVER_DIR/$SERVER_JAR" "$download_url" || return 1
+    # Mojang publishes SHA-1 for its server jars, fetched over HTTPS from its own manifest.
+    verify_download_checksum sha1 "$SERVER_DIR/$SERVER_JAR" "$expected_sha1"
 }
 
 install_fabric() {
@@ -614,7 +717,7 @@ install_bukkit() {
 
     cd "$BASE_DIR"
     rm -f "$output_jar"
-    java -jar "$buildtools_jar" --rev "$MC_VERSION" --compile craftbukkit
+    "$JAVA_BIN" -jar "$buildtools_jar" --rev "$MC_VERSION" --compile craftbukkit
 
     if [ ! -f "$output_jar" ]; then
         cecho "31" "BuildTools did not produce $output_jar"
@@ -625,17 +728,81 @@ install_bukkit() {
     cp "$output_jar" "$SERVER_DIR/$SERVER_JAR"
 }
 
+server_level_name() {
+    # The world folder the server uses (level-name in server.properties), "world" when unset or unsafe.
+    local level
+    level=$(sed -n 's/^level-name=//p' "$1/server.properties" 2>/dev/null | head -n1 | tr -d '\r')
+    case "$level" in
+        ""|.|..|*/*) level="world" ;;
+    esac
+    printf '%s' "$level"
+}
+
+carry_over_server_data() {
+    # carry_over_server_data <old dir> <new dir> <same type 0|1>
+    # Moves worlds, settings and player lists from the old server into the new one. With the same
+    # server software it also keeps plugins, mods and their configs; only the new jar and the
+    # files Paper/Fabric generate for that jar (libraries, versions, cache) come from the new install.
+    local from="$1" to="$2" same_type="$3" level item name
+    level="$(server_level_name "$from")"
+    for item in "$level" "${level}_nether" "${level}_the_end" server.properties ops.json whitelist.json \
+                banned-players.json banned-ips.json usercache.json; do
+        [ -e "$from/$item" ] || continue
+        rm -rf "${to:?}/$item"
+        mv "$from/$item" "$to/$item" || return 1
+    done
+    [ "$same_type" = "1" ] || return 0
+    for item in "$from"/* "$from"/.[!.]*; do
+        [ -e "$item" ] || continue
+        name="$(basename "$item")"
+        case "$name" in
+            "$SERVER_JAR"|eula.txt|libraries|versions|cache|logs|.fabric) continue ;;
+        esac
+        rm -rf "${to:?}/$name"
+        mv "$item" "$to/$name" || return 1
+    done
+}
+
 install_server() {
-    local live_server_dir temp_server_dir backup_server_dir install_ok
+    local live_server_dir temp_server_dir backup_server_dir previous_server_dir install_ok
+    local old_type old_version keep_data answer same_type item
+    old_type="$SERVER_TYPE"
+    old_version="$MC_VERSION"
     ensure_packages
-    prompt_server_type
+    prompt_server_type || return 1
     prompt_minecraft_version
     prompt_ram "$RAM_GB"
 
     live_server_dir="$BASE_DIR/server"
     temp_server_dir="$BASE_DIR/server.installing"
     backup_server_dir="$BASE_DIR/server.backup"
+    previous_server_dir="$BASE_DIR/server.previous"
     install_ok=0
+
+    keep_data=0
+    if [ -d "$live_server_dir/$(server_level_name "$live_server_dir")" ] || [ -f "$live_server_dir/server.properties" ]; then
+        printf '\nKeep the existing world, settings and player lists? [Y/n]: '
+        read -r answer || answer=""
+        if [ -z "$answer" ] || [[ "$answer" =~ ^[Yy]$ ]]; then
+            keep_data=1
+        else
+            cecho "33" "The new server starts with a fresh world; the old one stays in $previous_server_dir."
+        fi
+        if [ "$keep_data" -eq 1 ] && is_valid_minecraft_version "$old_version" && version_is_older "$MC_VERSION" "$old_version"; then
+            cecho "33" "Minecraft ${MC_VERSION} is older than ${old_version}. A world saved by a newer version"
+            cecho "33" "may not load, or may break, on an older one. A copy stays in $previous_server_dir."
+            printf 'Install the older version anyway? [y/N]: '
+            read -r answer || answer=""
+            if ! [[ "$answer" =~ ^[Yy]$ ]]; then
+                cecho "33" "Cancelled; the server was not changed."
+                return 1
+            fi
+        fi
+    fi
+    same_type=0
+    [ "$old_type" = "$SERVER_TYPE" ] && same_type=1
+
+    ensure_java "$(java_major_for_version "$MC_VERSION")" || return 1
 
     rm -rf "$temp_server_dir" "$backup_server_dir"
     mkdir -p "$temp_server_dir"
@@ -679,7 +846,24 @@ install_server() {
     fi
 
     SERVER_DIR="$live_server_dir"
-    rm -rf "$backup_server_dir"
+    if [ -d "$backup_server_dir" ]; then
+        if [ "$keep_data" -eq 1 ] && ! carry_over_server_data "$backup_server_dir" "$live_server_dir" "$same_type"; then
+            # Put everything back as it was: the old server returns whole, the new install is dropped.
+            cecho "31" "Could not move the world into the new server; restoring the old server."
+            for item in "$live_server_dir"/* "$live_server_dir"/.[!.]*; do
+                [ -e "$item" ] || continue
+                [ -e "$backup_server_dir/$(basename "$item")" ] || mv "$item" "$backup_server_dir/" 2>/dev/null || true
+            done
+            rm -rf "$live_server_dir"
+            mv "$backup_server_dir" "$live_server_dir"
+            return 1
+        fi
+        # What was not carried over (old jar, a fresh-world install's old world, other software's
+        # plugins) stays one install back, so nothing a reinstall replaces is lost for good.
+        rm -rf "$previous_server_dir"
+        mv "$backup_server_dir" "$previous_server_dir"
+        cecho "36" "Files of the previous install that were not carried over are in $previous_server_dir."
+    fi
 
     write_start_script
     save_state
@@ -1576,8 +1760,8 @@ playit_menu() {
         echo "8. Back"
         printf '\nSelect [1-8, b, q]: '
         read -r choice || {
-            choice=""
-            continue
+            echo
+            return 1
         }
 
         case "$choice" in
@@ -1607,8 +1791,8 @@ manual_playit_menu() {
         echo "0. Back"
         printf '\nSelect [1-5, 0, b, q]: '
         read -r choice || {
-            choice=""
-            continue
+            echo
+            return 1
         }
 
         case "$choice" in
@@ -1773,8 +1957,8 @@ server_config_menu() {
         echo "10. Back"
         printf '\nSelect [1-10]: '
         read -r choice || {
-            choice=""
-            continue
+            echo
+            return 1
         }
 
         case "$choice" in
@@ -1875,8 +2059,8 @@ main_menu() {
         echo "8. Exit"
         printf '\nSelect [1-8]: '
         read -r choice || {
-            choice=""
-            continue
+            echo
+            return 1
         }
 
         case "$choice" in
@@ -1892,7 +2076,7 @@ main_menu() {
     done
 }
 
-main_menu
+main_menu || exit 0
 """
 
 
