@@ -538,44 +538,65 @@ ensure_termux_storage_access() {
     return 1
 }
 
-install_dufs() {
-    local arch expected_sha256 download_url archive_path extract_dir webdav_path
-    case "$(uname -m)" in
-        aarch64|arm64) arch="arm64"; expected_sha256="8e34f043a4a324a4d5b7c827631556b48f266846124ceb5ad75e59b288b5d79a" ;;
-        armv7l|armv8l|arm) arch="armv7"; expected_sha256="eaa094e6e30b858df9183485d7cffbdaadb2e0aa7efa7aadd1ad147cefa0ae0d" ;;
-        x86_64) arch="amd64"; expected_sha256="ad2d01a60344e7089d0ecf8fb11cd69d69f3c0b740365007d8fa0023f2ed9cb9" ;;
-        i686|i386) arch="386"; expected_sha256="96384c4d8439d25e21dccc73754e40fbc0b3506eb3fcf5bd25f57d9404af65f4" ;;
-        *) cecho "31" "Unsupported device architecture for webdav: $(uname -m)"; return 1 ;;
-    esac
-    download_url="https://github.com/hacdias/webdav/releases/download/v$WEBDAV_VERSION/linux-$arch-webdav.tar.gz"
-    archive_path="$TMP_DIR/webdav.tar.gz"
-    extract_dir="$TMP_DIR/webdav-extract"
+# Upstream linux builds are static, non-PIE executables. Termux builds that start
+# every program through Android's linker (the Play Store build) refuse them with
+# "unexpected e_type: 2"; for those the hub uses an unmodified GOOS=android build
+# of the same version, published with this repository and pinned below.
+ANDROID_WEBDAV_URL="https://github.com/desquerteur/cellhasher-scripts/releases/download/webdav-android-v$WEBDAV_VERSION"
+WEBDAV_PROBE_OUTPUT=""
+
+# Downloads one webdav archive, checks its SHA-256, installs it and runs it once.
+# Returns 2 when the download or checksum failed, 3 when the binary does not run.
+fetch_webdav() {
+    local download_url="$1" expected_sha256="$2" archive_path="$TMP_DIR/webdav.tar.gz" extract_dir="$TMP_DIR/webdav-extract" webdav_path probe_rc
     rm -rf "$extract_dir"
     mkdir -p "$extract_dir"
-    echo "[2/4] Downloading webdav $WEBDAV_VERSION ($arch)..."
     echo "This can take a minute on mobile data or slow Wi-Fi."
-    curl --progress-bar -fL --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 2 "$download_url" -o "$archive_path" 2>> "$INSTALL_LOG_FILE" || { cecho "31" "Failed to download webdav."; return 1; }
+    curl --progress-bar -fL --connect-timeout 20 --max-time 300 --retry 3 --retry-delay 2 "$download_url" -o "$archive_path" 2>> "$INSTALL_LOG_FILE" || { cecho "31" "Failed to download webdav."; return 2; }
     echo "[3/4] Verifying the download..."
     if ! printf '%s  %s\n' "$expected_sha256" "$archive_path" | sha256sum -c - >> "$INSTALL_LOG_FILE" 2>&1; then
         rm -f "$archive_path"
         cecho "31" "webdav download does not match its SHA-256 and was discarded."
-        return 1
+        return 2
     fi
     echo "[4/4] Unpacking and testing webdav..."
-    tar -xzf "$archive_path" -C "$extract_dir" >> "$INSTALL_LOG_FILE" 2>&1 || { cecho "31" "Failed to unpack webdav."; return 1; }
+    tar -xzf "$archive_path" -C "$extract_dir" >> "$INSTALL_LOG_FILE" 2>&1 || { cecho "31" "Failed to unpack webdav."; return 2; }
     webdav_path=$(find "$extract_dir" -type f -name webdav | head -n1)
-    if [ -z "$webdav_path" ]; then cecho "31" "webdav binary was not found after unpacking."; return 1; fi
-    cp "$webdav_path" "$DUFS_BIN" || { cecho "31" "Could not install the webdav binary."; return 1; }
+    if [ -z "$webdav_path" ]; then cecho "31" "webdav binary was not found after unpacking."; return 2; fi
+    cp "$webdav_path" "$DUFS_BIN" || { cecho "31" "Could not install the webdav binary."; return 2; }
     chmod 755 "$DUFS_BIN"
     rm -rf "$extract_dir" "$archive_path"
-    local probe_output probe_rc
-    probe_output=$("$DUFS_BIN" version 2>&1); probe_rc=$?
-    printf '[%s] webdav version check (rc=%s): %s\n' "$(date '+%F %T')" "$probe_rc" "$probe_output" >> "$INSTALL_LOG_FILE"
-    if [ "$probe_rc" -ne 0 ]; then
-        cecho "31" "webdav installed but does not run on this device (exit code $probe_rc)."
-        printf '%s\n' "$probe_output" | tail -n 10
-        return 1
+    WEBDAV_PROBE_OUTPUT=$("$DUFS_BIN" version 2>&1); probe_rc=$?
+    printf '[%s] webdav version check (rc=%s): %s\n' "$(date '+%F %T')" "$probe_rc" "$WEBDAV_PROBE_OUTPUT" >> "$INSTALL_LOG_FILE"
+    [ "$probe_rc" -eq 0 ] || return 3
+}
+
+install_dufs() {
+    local arch expected_sha256 android_sha256="" rc
+    case "$(uname -m)" in
+        aarch64|arm64) arch="arm64"; expected_sha256="8e34f043a4a324a4d5b7c827631556b48f266846124ceb5ad75e59b288b5d79a"
+                       android_sha256="e8881aba166a4451cb5b01f938bf14063cefa1f1c521de3ef9db9280c17613fc" ;;
+        armv7l|armv8l|arm) arch="armv7"; expected_sha256="eaa094e6e30b858df9183485d7cffbdaadb2e0aa7efa7aadd1ad147cefa0ae0d"
+                       android_sha256="04c7d56c03af3e1d9e2cfe3bc950e894b3c313748f6b44f8e310dbd5e72d42d0" ;;
+        x86_64) arch="amd64"; expected_sha256="ad2d01a60344e7089d0ecf8fb11cd69d69f3c0b740365007d8fa0023f2ed9cb9"
+                       android_sha256="d54de206b1c7000f3b20fad782055e796532adfe64e3b269d286876c30725c49" ;;
+        i686|i386) arch="386"; expected_sha256="96384c4d8439d25e21dccc73754e40fbc0b3506eb3fcf5bd25f57d9404af65f4" ;;
+        *) cecho "31" "Unsupported device architecture for webdav: $(uname -m)"; return 1 ;;
+    esac
+    echo "[2/4] Downloading webdav $WEBDAV_VERSION ($arch)..."
+    fetch_webdav "https://github.com/hacdias/webdav/releases/download/v$WEBDAV_VERSION/linux-$arch-webdav.tar.gz" "$expected_sha256"
+    rc=$?
+    if [ "$rc" -eq 3 ] && [ -n "$android_sha256" ] && printf '%s' "$WEBDAV_PROBE_OUTPUT" | grep -q 'unexpected e_type'; then
+        cecho "33" "This Termux starts programs through Android's linker, which refuses the standard webdav build."
+        echo "[2/4] Downloading the Android build of webdav $WEBDAV_VERSION ($arch)..."
+        fetch_webdav "$ANDROID_WEBDAV_URL/android-$arch-webdav.tar.gz" "$android_sha256"
+        rc=$?
     fi
+    if [ "$rc" -eq 3 ]; then
+        cecho "31" "webdav installed but does not run on this device."
+        printf '%s\n' "$WEBDAV_PROBE_OUTPUT" | tail -n 10
+    fi
+    [ "$rc" -eq 0 ] || return 1
     DUFS_VERSION="$WEBDAV_VERSION"
 }
 

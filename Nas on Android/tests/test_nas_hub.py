@@ -273,6 +273,47 @@ install_dufs; echo "rc=$?"; ls "$TMP_DIR"''')
         self.assertIn("rc=1", out)
         self.assertNotIn("webdav.tar.gz", out)
 
+    # curl serves a fake archive per URL; sha256sum records which pinned hash was asked for.
+    FALLBACK = r'''
+uname() { echo x86_64; }
+make_archive() { mkdir -p "$HOME/pkg-$1"; printf '#!/bin/sh\n%s\n' "$2" > "$HOME/pkg-$1/webdav"; chmod 755 "$HOME/pkg-$1/webdav"
+                 tar -czf "$HOME/$1.tgz" -C "$HOME/pkg-$1" webdav; }
+make_archive linux 'echo "error: \"$0\" has unexpected e_type: 2" >&2; exit 1'
+make_archive android '[ "$1" = version ] && echo "WebDAV version: 6.0.0"'
+curl_kind() { case "$1" in *desquerteur*) echo android ;; *) echo linux ;; esac; }
+sha256sum() { read -r hash _; echo "SHA $hash" >> "$HOME/sha-asked"; }
+'''
+
+    def run_fallback(self, extra=""):
+        return self.run_hub(self.FALLBACK + extra + '''
+curl() { local url="" out=""; while [ "$#" -gt 0 ]; do case "$1" in -o) out="$2"; shift ;; https://*) url="$1" ;; esac; shift; done
+         echo "GET $url"; cp "$HOME/$(curl_kind "$url").tgz" "$out"; }
+DUFS_VERSION=""; install_dufs; echo "rc=$? saved=$DUFS_VERSION"; "$DUFS_BIN" version; cat "$HOME/sha-asked"''')
+
+    def test_linker_refusal_switches_to_the_pinned_android_build(self):
+        out = self.run_fallback()
+        self.assertIn("GET https://github.com/hacdias/webdav/releases/download/v6.0.0/linux-amd64-webdav.tar.gz", out)
+        self.assertIn("GET https://github.com/desquerteur/cellhasher-scripts/releases/download/"
+                      "webdav-android-v6.0.0/android-amd64-webdav.tar.gz", out)
+        self.assertIn("SHA ad2d01a60344e7089d0ecf8fb11cd69d69f3c0b740365007d8fa0023f2ed9cb9", out)
+        self.assertIn("SHA d54de206b1c7000f3b20fad782055e796532adfe64e3b269d286876c30725c49", out)
+        self.assertIn("refuses the standard webdav build", out)
+        self.assertIn("rc=0 saved=6.0.0", out)
+        self.assertIn("WebDAV version: 6.0.0", out)
+
+    def test_other_run_failures_do_not_switch_builds(self):
+        out = self.run_fallback("make_archive linux 'echo boom >&2; exit 159'")
+        self.assertNotIn("desquerteur", out)
+        self.assertIn("does not run on this device", out)
+        self.assertIn("boom", out)
+        self.assertIn("rc=1 saved=", out)
+
+    def test_android_build_with_wrong_checksum_is_rejected(self):
+        out = self.run_fallback('sha256sum() { read -r hash _; echo "SHA $hash" >> "$HOME/sha-asked"; case "$hash" in d54d*) return 1 ;; esac; }')
+        self.assertIn("desquerteur", out)
+        self.assertIn("does not match its SHA-256", out)
+        self.assertIn("rc=1 saved=", out)
+
     def test_tunnel_url_is_read_from_log_when_status_is_empty(self):
         out = self.run_hub('''
 : > "$TUNNEL_STATUS_FILE"

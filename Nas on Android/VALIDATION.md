@@ -145,8 +145,11 @@ it): **22/22 checks passed.**
   opening a public tunnel from a test run is avoided on purpose).
 - Typed launch on a store (F-Droid/Play) build of Termux. A Play build of
   Termux (target SDK ≥ 29) probably has to exec through Android's linker,
-  which refuses the static webdav binary (see run 3); the hub would then
-  stop with "does not run on this device". The GitHub/F-Droid build is what the host
-  script installs.
+  which refuses the static webdav binary (see run 3). Since 2026-12-18 the
+  hub then switches to the `GOOS=android` build of webdav 6.0.0 from the
+  release `webdav-android-v6.0.0` (pinned SHA-256, rebuild with
+  `tools/build_android_webdav.ps1`; offline-tested, emulator run with forced
+  linker exec pending). The GitHub build of Termux is what the host script
+  installs.
 - Migration on a real phone (the emulator migrated a real webdav 5.18.1
   NAS; ARM builds and phones with years-old installs are untested).
