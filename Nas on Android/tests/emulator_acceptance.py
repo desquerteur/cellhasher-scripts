@@ -54,8 +54,15 @@ class Acceptance:
 
     def termux_sh(self, script, timeout=120):
         """Run a bash snippet as the Termux app user with Termux's environment."""
+        # termux-exec 2.x renamed its library. Under run-as (SELinux runas_app, not Termux's
+        # untrusted_app_27) it routes every exec through Android's linker, which refuses the
+        # static non-PIE webdav binary ("unexpected e_type: 2"). Inside Termux itself the same
+        # binary runs (checked 2026-12-18), so the harness asks for direct exec.
+        new_lib, old_lib = f"{PREFIX}/lib/libtermux-exec-ld-preload.so", f"{PREFIX}/lib/libtermux-exec.so"
+        preload = f"$([ -f {new_lib} ] && echo {new_lib} || echo {old_lib})"
         env = (f"HOME={HOME} PREFIX={PREFIX} PATH={PREFIX}/bin:/system/bin "
-               f"LD_PRELOAD={PREFIX}/lib/libtermux-exec.so TMPDIR={PREFIX}/tmp LANG=en_US.UTF-8")
+               f"LD_PRELOAD={preload} TERMUX_EXEC__SYSTEM_LINKER_EXEC__MODE=disable "
+               f"TMPDIR={PREFIX}/tmp LANG=en_US.UTF-8")
         command = f"cd {HOME} && env {env} {PREFIX}/bin/bash -c {shlex.quote(script)}"
         return self.adb("shell", "run-as", "com.termux", "sh", "-c", shlex.quote(command), timeout=timeout)
 
@@ -162,9 +169,13 @@ class Acceptance:
                     not any(secret in config for secret in self.creds.values()))
 
     def check_access(self, label):
-        redirect = self.adb("emu", "redirect", "add", f"tcp:{self.args.host_port}:8080")
+        redirect = self.adb("emu", "redir", "add", f"tcp:{self.args.host_port}:8080")
         if "OK" not in redirect.out and "already" not in redirect.out.lower():
             self.record(f"{label}: emulator NAT redirect", False, redirect.out.strip())
+            return
+        if len(self.creds) != 3:
+            self.record(f"{label}: access checks", False,
+                        "no passwords captured; the first install must start from a fresh NAS")
             return
         admin, uploader, viewer = list(self.creds)
         stamp = str(int(time.time()))
@@ -208,7 +219,7 @@ class Acceptance:
             self.record("rerun keeps the passwords (none newly generated)", not shown_again)
             self.check_access("rerun")
         self.termux_sh(f". {LIB}; stop_nas; rm -f {LIB}", timeout=60)
-        self.adb("emu", "redirect", "del", f"tcp:{self.args.host_port}")
+        self.adb("emu", "redir", "del", f"tcp:{self.args.host_port}")
         Path(self.args.evidence).write_text(json.dumps(self.results, indent=2), encoding="utf-8")
         failed = [r["check"] for r in self.results if not r["ok"]]
         print(f"\n{len(self.results) - len(failed)}/{len(self.results)} checks passed")

@@ -70,7 +70,7 @@ shown when the check fails.
 
 | Check | Result |
 |---|---|
-| Offline regression tests (`tests/test_nas_hub.py`, Git Bash, stubs), incl. update, rollback and interrupted update/undo | 41/41 pass, 1 skipped (real `rsync`: not installed on the PC, runs on the emulator) |
+| Offline regression tests (`tests/test_nas_hub.py`, Git Bash, stubs), incl. update, rollback and interrupted update/undo | 41/41 pass, 1 skipped (real `rsync`: not installed on the PC; passed on the emulator, run 3) |
 | Ruff (`E9,F,B`), `bash -n` of the embedded script | clean |
 | The hub's own config code with the **real webdav 6.0.0** binary (Windows build): server starts, no login → 401, wrong password → 401, admin 207/201, uploader writes `shared/upload` but not `shared/public`, viewer reads `shared/public` only, no plain password in `webdav.yaml` or `runtime.env` | 12/12 pass |
 
@@ -99,16 +99,42 @@ Run 2 (17 Dec 2026, same AVD, code of 77082b6): **4/6 checks passed.**
 The webdav 6.0.0 `linux-amd64` download passed its SHA-256 check, but the
 installed binary failed its own `webdav version` check on the device, so no
 NAS was started (#18 reopened). The hub discarded the error output at that
-time. Ruled out offline: the architecture is right (x86_64 → `amd64`), the
-binary sits in Termux's app-private home with mode 755 (not on noexec shared
-storage), and it is a static Go binary (go1.27.4, no `PT_INTERP`), so neither
-glibc nor `termux-exec` is involved. Still open: whether Android's seccomp
-filter stops a system call of this Go build (exit code 159, SIGSYS) or
-something else; the next run shows it in `logs/install.log`.
+time; it now logs it.
 
-Still to run on the emulator: the fixed install, migration of a real webdav 5
-NAS with a custom password and files, an update cut off before the new start,
-real `rsync` push/pull with a newer file on each side.
+Run 3 (18 Dec 2026, same AVD, code of 8d3fea2) found the cause: the logged
+error was `"…/webdav" has unexpected e_type: 2`, which Android's `linker64`
+prints for a static, non-PIE executable (webdav 6.0.0 `linux-amd64` is
+static Go, go1.27.4). The architecture, mode 755 and app-private location
+were all fine. The fault was in the **test harness**, not in the hub: the
+acceptance test runs the hub under `run-as`, where termux-exec 2.x (its
+library was renamed to `libtermux-exec-ld-preload.so`) routes every exec
+through the system linker. Inside the real Termux session (SELinux
+`untrusted_app_27`) the same binary runs directly: `webdav version` →
+6.0.0, rc 0; only a forced linker exec reproduces the error. The harness
+now loads the new library name and sets
+`TERMUX_EXEC__SYSTEM_LINKER_EXEC__MODE=disable`. It also used the emulator
+console command `redirect` instead of `redir`. That run also hit a random
+Termux mirror whose index was mid-sync (apt exit 100); the AVD was pinned
+to `packages-cf.termux.dev` for the run.
+
+With those test fixes: **26/26 checks passed** (fresh first install, rerun):
+only bcrypt hashes in `webdav.yaml`, no plain password in `runtime.env`,
+tunnel safety check passes on the protected NAS, and through the emulator
+NAT for both runs: no login → 401, wrong password → 401, admin lists (207)
+and writes anywhere (201), uploader writes `shared/upload` (201) but not
+`shared/public` (403), viewer reads `shared/public` (200) but cannot write
+there (403) or read `shared/upload` (403); the rerun keeps every password.
+
+Scenario run on the same emulator (`tests/emulator_migration_scenario.py`:
+hub 1.1.0 from `77082b6^` sets up the old NAS, then the current hub updates
+it): **22/22 checks passed.**
+
+| Scenario | Result |
+|---|---|
+| webdav **5.18.1** NAS (SHA-256 checked) with own admin and viewer passwords and a user file, updated to 6.0.0 | pass: 6.0.0 runs, no login → 401, admin and viewer log in with their old passwords, file kept and served, no plain password anywhere under `cellhasher-nas` (incl. backups), no update/backup folder left |
+| Update killed (`kill -9`) right after the swap, before the new NAS answered (phase `swapping`) | pass: the next hub start says so, restores webdav 5.18.1 with its config and logins, restarts it; old password works, file kept, nothing left behind |
+| Next update after that recovery | pass: 6.0.0 with the old password, no plain password left |
+| Real `rsync` push/pull with a newer file on each side | pass: push keeps the newer external file and copies the rest; pull brings the newer external file in and does not replace a newer NAS file |
 
 ## Still not verified on real hardware
 
@@ -117,6 +143,10 @@ real `rsync` push/pull with a newer file on each side.
 - Access from another device on a real Wi-Fi network.
 - The Cloudflare quick tunnel itself (the safety check is tested offline;
   opening a public tunnel from a test run is avoided on purpose).
-- Typed launch on a store (F-Droid/Play) build of Termux.
-- Migration of a real phone that runs the old v5 NAS with `admin123`-style
-  passwords.
+- Typed launch on a store (F-Droid/Play) build of Termux. A Play build of
+  Termux (target SDK ≥ 29) probably has to exec through Android's linker,
+  which refuses the static webdav binary (see run 3); the hub would then
+  stop with "does not run on this device". The GitHub/F-Droid build is what the host
+  script installs.
+- Migration on a real phone (the emulator migrated a real webdav 5.18.1
+  NAS; ARM builds and phones with years-old installs are untested).
