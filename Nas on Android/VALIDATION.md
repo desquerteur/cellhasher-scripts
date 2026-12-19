@@ -162,4 +162,10 @@ expected, only bcrypt hashes on disk, rerun keeps the passwords.
   of Termux is what the host script installs; a real Play/F-Droid Termux still
   has to confirm the fallback.
 - Migration on a real phone (the emulator migrated a real webdav 5.18.1
-  NAS; ARM builds and phones with years-old installs are untested).
+  NAS; ARM builds and phones with years-old installs are untested). Offline
+  since 2026-12-19: the exact state of the March 2026 hub (`9f5b7fd`: its
+  runtime.env and webdav.yaml, default passwords, webdav 5.11.x, saved version
+  `5.11.3` or `latest`) starts as is and updates to 6.0.0 with files kept,
+  every default password replaced and an own admin password kept
+  (`test_march_2026_*`). The phone run still has to confirm it with the real
+  ARM64 webdav 5.x binary.

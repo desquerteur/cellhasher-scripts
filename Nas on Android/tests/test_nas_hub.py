@@ -188,6 +188,116 @@ load_runtime; [ "$ADMIN_HASH" = "$(hash_password mine-own-pw)" ] && echo LOGIN-K
         self.assertNotIn("PLAIN", out)
         self.assertNotIn("LEFTOVER", out)
 
+    # The state hub version 9f5b7fd (March 2026, likely still on farm phones) leaves behind:
+    # its exact runtime.env and webdav.yaml (generated with that version's save_runtime and
+    # write_dufs_config), the default passwords, and the webdav 5.x that was "latest" then.
+    # SAVED is what it wrote as DUFS_VERSION ("latest" when the GitHub API call failed).
+    @staticmethod
+    def march_install(saved="5.11.3", admin="admin123"):
+        return r'''
+mv "$DUFS_BIN" "$HOME/v6"
+printf '%s\n' '[ "$1" = -c ] || exit 0' 'echo $$ >> "$HOME/fake-pids"; while :; do sleep 1; done' >> "$HOME/v6"
+printf '#!/bin/sh\n[ "$1" = version ] && { echo 5.11.3; exit; }\necho $$ >> "$HOME/fake-pids"; while :; do sleep 1; done\n' > "$DUFS_BIN"; chmod 755 "$DUFS_BIN"
+R="$DATA_DIR/storage"
+cat > "$RUNTIME_ENV" <<EOF
+NAS_PORT='8080'
+NAS_BIND='0.0.0.0'
+NAS_ROOT='$R'
+EXTERNAL_MODE='none'
+EXTERNAL_PATH=''
+RCLONE_REMOTE=''
+TUNNEL_PROVIDER='cloudflared'
+TUNNEL_HOST=''
+TUNNEL_LOCAL_HOST='127.0.0.1'
+TUNNEL_SUBDOMAIN=''
+TUNNEL_URL=''
+LAST_LAN_IP=''
+DUFS_VERSION='@SAVED@'
+LAST_INSTALL_AT=''
+ADMIN_USER='admin'
+ADMIN_PASS='@ADMIN@'
+UPLOADER_USER='uploader'
+UPLOADER_PASS='upload123'
+VIEWER_USER='viewer'
+VIEWER_PASS='viewer123'
+EOF
+cat > "$DUFS_CONFIG" <<EOF
+address: 0.0.0.0
+port: 8080
+directory: $R
+permissions: R
+log:
+  format: console
+  colors: false
+  outputs:
+    - stderr
+users:
+  - username: admin
+    password: @ADMIN@
+    permissions: CRUD
+  - username: uploader
+    password: upload123
+    directory: $R
+    permissions: none
+    rules:
+      - path: /shared/public/
+        permissions: R
+      - path: /shared/upload/
+        permissions: CRUD
+      - path: /users/uploader/
+        permissions: CRUD
+  - username: viewer
+    password: viewer123
+    directory: $R
+    permissions: none
+    rules:
+      - path: /shared/public/
+        permissions: R
+      - path: /users/viewer/
+        permissions: R
+EOF
+mkdir -p "$R/shared/public"; echo keep > "$R/shared/public/photo.txt"
+ensure_base_packages() { :; }; ensure_termux_storage_access() { :; }
+install_dufs() { cp "$HOME/v6" "$DUFS_BIN"; DUFS_VERSION="$WEBDAV_VERSION"; }
+login_probe() { case "$1" in *:8080/) printf 401 ;; *) [ -f "$UPDATE_DIR/trial.pid" ] && printf 401 || printf 000 ;; esac; }
+march_report() {
+    load_runtime; echo "bin=$(installed_webdav_version) saved=$DUFS_VERSION file=$(cat "$NAS_ROOT/shared/public/photo.txt")"
+    nas_is_running && echo "nas=up" || echo "nas=down"
+    [ -d "$UPDATE_DIR" ] && echo LEFTOVER
+    grep -rlE 'admin123|upload123|viewer123|my-farm-pw' "$BASE_DIR" | sed 's/^/PLAIN /'
+    grep -c "username:" "$DUFS_CONFIG" | sed 's/^/users=/'
+    stop_nas >/dev/null
+}
+'''.replace("@SAVED@", saved).replace("@ADMIN@", admin)
+
+    def test_march_2026_install_starts_as_is_before_the_update(self):
+        for saved in ("5.11.3", "latest"):
+            out = self.run_hub(self.march_install(saved) + 'start_nas; echo "start-rc=$?"; nas_is_running && echo UP; stop_nas >/dev/null')
+            self.assertIn("old webdav version", out, saved)
+            self.assertIn("start-rc=0", out, saved)
+            self.assertIn("UP", out, saved)
+
+    def test_march_2026_install_with_default_passwords_is_migrated(self):
+        for saved in ("5.11.3", "latest"):
+            out = self.run_hub(self.march_install(saved) + 'start_nas >/dev/null; install_or_reinstall_nas <<< y; echo "update-rc=$?"; march_report')
+            self.assertIn("update-rc=0", out, saved)
+            self.assertIn("bin=6.0.0 saved=6.0.0 file=keep", out, saved)
+            self.assertIn("nas=up", out, saved)
+            self.assertIn("users=3", out, saved)
+            for user in ("admin", "uploader", "viewer"):  # every default replaced and shown once
+                self.assertIn(f"  {user} / ", out, saved)
+            self.assertNotIn("PLAIN", out, saved)
+            self.assertNotIn("LEFTOVER", out, saved)
+
+    def test_march_2026_install_keeps_an_own_admin_password(self):
+        out = self.run_hub(self.march_install(admin="my-farm-pw") + '''start_nas >/dev/null; install_or_reinstall_nas <<< y; echo "update-rc=$?"
+load_runtime; [ "$ADMIN_HASH" = "$(hash_password my-farm-pw)" ] && echo LOGIN-KEPT; march_report''')
+        self.assertIn("update-rc=0", out)
+        self.assertIn("LOGIN-KEPT", out)
+        self.assertNotIn("  admin / ", out)
+        self.assertIn("  uploader / ", out)
+        self.assertNotIn("PLAIN", out)
+
     def test_update_leaves_a_stopped_nas_stopped(self):
         out = self.run_hub(self.UPDATE + "stop_nas; update; report")
         self.assertIn("update-rc=0", out)
