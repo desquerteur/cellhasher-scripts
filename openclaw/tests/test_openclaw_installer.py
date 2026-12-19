@@ -124,6 +124,91 @@ class SetupScriptTests(unittest.TestCase):
         self.assertIn('"$PREFIX/bin/proot-distro" login ubuntu -- /bin/true', script)
 
 
+FAKE_PROOT_DISTRO = r'''#!/bin/bash
+# Stand-in for proot-distro: answers the setup script's Ubuntu commands from files in $FAKE_STATE.
+state="$FAKE_STATE"
+[ "$1" = login ] || { echo "other: $*" >> "$state/calls"; exit 0; }
+payload="${*: -1}"
+echo "login: $payload" >> "$state/calls"
+case "$payload" in
+  /bin/true) exit 0 ;;
+  *"getent hosts"*) [ -e "$state/dns_ok" ] ;;
+  *"rm -f /etc/resolv.conf"*) echo "rewrote resolv.conf" >> "$state/calls"; [ -z "${FIX_DNS:-}" ] || touch "$state/dns_ok" ;;
+  *"ls -l /etc/resolv.conf"*) echo "lrwxrwxrwx /etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf" ;;
+  *"command -v openclaw"*) [ ! -e "$state/openclaw" ] || echo /usr/bin/openclaw ;;
+  *"test -f /root/hijack.js"*) [ -e "$state/openclaw" ] ;;
+  /bin/bash)
+    cat > "$state/ubuntu_setup.sh"
+    echo "ran ubuntu setup" >> "$state/calls"
+    if [ -n "${APT_FAIL:-}" ]; then echo "Error: Unable to locate package curl"; exit 100; fi
+    touch "$state/openclaw" ;;
+  *) exit 0 ;;
+esac
+'''
+
+
+@unittest.skipUnless(BASH, "bash is not available")
+class SetupFlowTests(unittest.TestCase):
+    """Runs the real setup script in bash, with Termux's commands replaced by stubs."""
+
+    def run_setup(self, dns_ok=False, fix_dns=False, apt_fail=False):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = Path(tmp).as_posix()
+        if len(root) > 1 and root[1] == ":":   # Git Bash: C:/x -> /c/x, so PATH entries keep no colon
+            root = "/" + root[0].lower() + root[2:]
+        state = Path(tmp) / "state"
+        state.mkdir()
+        if dns_ok:
+            (state / "dns_ok").touch()
+        script = installer.TERMUX_SETUP_SCRIPT.replace("/data/user/0/com.termux/files", root + "/termux")
+        script = script.replace('export PATH="$PREFIX/bin:/system/bin"', 'export PATH="$PREFIX/bin:/usr/bin:/bin"', 1)
+        bin_dir = Path(tmp) / "termux" / "usr" / "bin"
+        bin_dir.mkdir(parents=True)
+        (Path(tmp) / "termux" / "home").mkdir()
+        stubs = {"proot-distro": FAKE_PROOT_DISTRO, "pkg": "#!/bin/bash\nexit 0\n",
+                 "python": "#!/bin/bash\nexit 0\n", "termux-wake-lock": "#!/bin/bash\nexit 0\n"}
+        for name, body in stubs.items():
+            (bin_dir / name).write_text(body, encoding="utf-8", newline="\n")
+        (Path(tmp) / "setup.sh").write_text(script, encoding="utf-8", newline="\n")
+        env = dict(os.environ, FAKE_STATE=state.as_posix())
+        if fix_dns:
+            env["FIX_DNS"] = "1"
+        if apt_fail:
+            env["APT_FAIL"] = "1"
+        result = subprocess.run([BASH, "./setup.sh"], check=False, cwd=tmp, env=env, capture_output=True, text=True,
+                                timeout=120)
+        logs = Path(tmp) / "termux" / "home" / "server" / "logs"
+        status = (logs / "openclaw-install.status").read_text(encoding="utf-8").strip()
+        log = (logs / "openclaw-install.log").read_text(encoding="utf-8")
+        calls = (state / "calls").read_text(encoding="utf-8") if (state / "calls").exists() else ""
+        return result.returncode, status, log, calls
+
+    def test_working_dns_is_left_alone(self):
+        code, status, _, calls = self.run_setup(dns_ok=True)
+        self.assertEqual((code, status), (0, "success"))
+        self.assertNotIn("rewrote resolv.conf", calls)
+
+    def test_broken_ubuntu_dns_is_repaired_before_apt(self):
+        code, status, log, calls = self.run_setup(fix_dns=True)
+        self.assertEqual((code, status), (0, "success"))
+        self.assertIn("stub-resolv.conf", log)   # the old configuration is kept in the log
+        self.assertIn("[OK] Ubuntu resolves host names", log)
+        self.assertLess(calls.index("rewrote resolv.conf"), calls.index("ran ubuntu setup"))
+
+    def test_unrepairable_dns_fails_clearly_without_running_apt(self):
+        code, status, _, calls = self.run_setup()
+        self.assertEqual(code, 24)
+        self.assertEqual(status, "failed:Ubuntu cannot resolve host names (tried 1.1.1.1, 8.8.8.8, 9.9.9.9)")
+        self.assertNotIn("ran ubuntu setup", calls)
+
+    def test_failed_package_setup_is_reported_not_unexpected_exit(self):
+        code, status, log, _ = self.run_setup(dns_ok=True, apt_fail=True)
+        self.assertEqual(code, 25)
+        self.assertTrue(status.startswith("failed:Ubuntu package setup failed"), status)
+        self.assertIn("Unable to locate package curl", log)
+
+
 @unittest.skipUnless(BASH, "bash is not available")
 class SyntaxTests(unittest.TestCase):
     def test_setup_script(self):

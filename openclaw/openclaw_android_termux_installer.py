@@ -197,12 +197,28 @@ if ubuntu_has_openclaw; then
   '
 fi
 
+# Ubuntu resolves names through its own /etc/resolv.conf, not Android's resolver. Ubuntu images
+# often ship it as a link to systemd-resolved's stub (127.0.0.53), which nothing serves in proot,
+# and then every apt download fails with "Temporary failure resolving".
+ubuntu_dns_ok() {
+  "${UBUNTU_LOGIN[@]}" 'getent hosts archive.ubuntu.com >/dev/null 2>&1'
+}
+if ! ubuntu_dns_ok; then
+  log "[WARN] Ubuntu cannot resolve archive.ubuntu.com; its resolver configuration was:"
+  "${UBUNTU_LOGIN[@]}" 'ls -l /etc/resolv.conf; cat /etc/resolv.conf' 2>&1 | tee -a "$LOG_FILE" || true
+  log "[INFO] Writing public name servers to Ubuntu's /etc/resolv.conf"
+  "${UBUNTU_LOGIN[@]}" 'rm -f /etc/resolv.conf && printf "nameserver %s\n" 1.1.1.1 8.8.8.8 9.9.9.9 > /etc/resolv.conf' 2>&1 | tee -a "$LOG_FILE" || true
+  ubuntu_dns_ok || fail "Ubuntu cannot resolve host names (tried 1.1.1.1, 8.8.8.8, 9.9.9.9)" 24
+  log "[OK] Ubuntu resolves host names"
+fi
+
 log "[INFO] Configuring Ubuntu environment and installing OpenClaw"
 # proot-distro itself must run with Termux's PATH (it looks up `proot` there); only the shell
-# inside Ubuntu gets the clean Ubuntu environment.
-"$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- \
+# inside Ubuntu gets the clean Ubuntu environment. Inside `if`, so a failed apt or npm step is
+# reported as such instead of ending the script at the pipe ("unexpected installer exit").
+if ! "$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- \
   env -i HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  /bin/bash <<'EOF' 2>&1 | tee -a "$LOG_FILE"
+  /bin/bash <<'EOF' 2>&1 | tee -a "$LOG_FILE"; then
 set -euo pipefail
 export HOME=/root
 export USER=root
@@ -230,6 +246,8 @@ if ! grep -Fq 'export NODE_OPTIONS="-r /root/hijack.js ${NODE_OPTIONS:-}"' /root
   printf '\nexport NODE_OPTIONS="-r /root/hijack.js ${NODE_OPTIONS:-}"\n' >> /root/.bashrc
 fi
 EOF
+  fail "Ubuntu package setup failed (apt, Node.js or npm); see $LOG_FILE" 25
+fi
 
 if ! "${UBUNTU_LOGIN[@]}" 'test -f /root/hijack.js'; then
   fail "Ubuntu setup verification failed" 22
