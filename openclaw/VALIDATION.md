@@ -59,6 +59,15 @@ status correctly said `failed:Ubuntu package setup failed (apt, Node.js or npm)`
 installer installs Node.js from the 24.x line and checks the version before npm. Evidence:
 `evidence/openclaw-android/run4-20261219-1441`. One more emulator run confirms `openclaw` and hijack.js.
 
+## Emulator run 5 – 2026-12-19 (same AVD, after #38)
+
+9/9 pass. Termux APK SHA-256 matched, the launcher typed the setup command once and it started,
+setup finished with status `success`, the `claw` launcher is installed, `/usr/bin/openclaw` exists
+inside Ubuntu with Node.js v24.24.0 (>= 24.16), and the network-interface workaround (hijack.js) is
+loaded. This confirms #35–#38 on the emulator. Setup took about 9 minutes after boot. Evidence:
+`evidence/openclaw-android/run5-20261219-1524` (`oc.json`, `oc.install.log`, `oc.host.log`,
+`oc.termux.png`). The emulator scope of this installer is complete; only the points below remain.
+
 ## Needs a real phone
 
 - ARM64 Ubuntu rootfs and Node.js 24 under proot on a real device
