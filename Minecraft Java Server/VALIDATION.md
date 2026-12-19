@@ -21,8 +21,19 @@ Harness: `tests/emulator_acceptance.py`. Results (all PASS):
 - Paper jar sha256 verified against the fill API
 - server reaches "Done"; port 25565 accepts connections through the emulator NAT
 
-Not completed: the run stopped after the first start (the harness session ended), so
-**reinstall keeps the world** has only offline coverage so far. It is the next emulator step.
+Not completed: the run stopped after the first start (the harness session ended).
+
+## Emulator run 2 – 2026-12-19 (same AVD, full harness incl. reinstall)
+
+16/18 checks PASS; both FAILs were the harness, not the hub:
+
+- everything from run 1 again (launcher, Paper 26.3, OpenJDK 25.0.5.1, jar sha256, "Done", port 25565)
+- **reinstall keeps the world**: a marker file in the world and `ops.json` survive a reinstall, the
+  previous jar is parked in `server.previous`, the reinstalled server reaches "Done" and serves 25565
+- FAIL x2 "server stops on 'stop'": the server did stop and save (its log ends with all worlds saved and
+  the worker pools terminating within 7 s), but the harness's `pgrep -f 'jar server.jar nogui'` matched
+  its own `bash -c` command line and so always saw a running server. Fixed with the `[j]ar` pattern;
+  the next emulator run confirms the check itself.
 
 ## Needs a real phone
 

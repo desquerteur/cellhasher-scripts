@@ -183,7 +183,8 @@ class Acceptance:
             self.record(f"{label}: port 25565 accepts connections via emulator NAT", reachable)
             self.adb("emu", "redir", "del", f"tcp:{self.args.host_port}")
         self.termux_sh(f"echo stop >> {CTL}", timeout=30)
-        running = "pgrep -f 'jar server.jar nogui' >/dev/null && echo RUNNING || true"
+        # "[j]ar" keeps pgrep from matching this very bash -c command line, which holds the pattern too.
+        running = "pgrep -f '[j]ar server.jar nogui' >/dev/null && echo RUNNING || true"
         stopped = self.wait_for(lambda: "RUNNING" not in self.termux_sh(running).out, 120, 5)
         self.termux_sh("pkill -f 'tail -f .*mc-acceptance.ctl' || true; "
                        "pkill -f 'jar server.jar nogui' || true", timeout=30)

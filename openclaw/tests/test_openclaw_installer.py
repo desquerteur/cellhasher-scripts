@@ -100,6 +100,18 @@ class DownloadTests(unittest.TestCase):
             self.assertTrue(os.path.exists(path))
 
 
+class SetupScriptTests(unittest.TestCase):
+    def test_proot_distro_never_runs_with_ubuntu_path(self):
+        # proot-distro finds `proot` through Termux's PATH; a clean Ubuntu env belongs after `--`.
+        lines = installer.TERMUX_SETUP_SCRIPT.replace("\\\n", " ").splitlines()
+        calls = [line for line in lines if "proot-distro\" login" in line]
+        self.assertGreaterEqual(len(calls), 5)
+        for line in calls:
+            before = line.split("proot-distro\" login", 1)[0]
+            self.assertNotIn("env -i", before, line)
+            self.assertNotIn("PATH=/usr", before, line)
+
+
 @unittest.skipUnless(BASH, "bash is not available")
 class SyntaxTests(unittest.TestCase):
     def test_setup_script(self):

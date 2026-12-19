@@ -190,8 +190,11 @@ if [ -d "$UBUNTU_ROOTFS" ] && ubuntu_has_openclaw; then
 fi
 
 log "[INFO] Configuring Ubuntu environment and installing OpenClaw"
-env -i HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  "$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- /bin/bash <<'EOF' 2>&1 | tee -a "$LOG_FILE"
+# proot-distro itself must run with Termux's PATH (it looks up `proot` there); only the shell
+# inside Ubuntu gets the clean Ubuntu environment.
+"$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- \
+  env -i HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  /bin/bash <<'EOF' 2>&1 | tee -a "$LOG_FILE"
 set -euo pipefail
 export HOME=/root
 export USER=root
@@ -225,7 +228,7 @@ if ! "${UBUNTU_LOGIN[@]}" 'test -f /root/hijack.js'; then
 fi
 if ! ubuntu_has_openclaw; then
   fail "OpenClaw was not installed inside Ubuntu" 23
-  fi
+fi
 
 python "$HOME/server/scripts/test.py" 2>&1 | tee -a "$LOG_FILE"
 log "[OK] OpenClaw files installed"
