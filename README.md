@@ -10,7 +10,7 @@ Android phones over ADB and sets up a service inside
 | [`Crafty on Android`](Crafty%20on%20Android/README.md) | `crafty_android_installer.py` | Crafty Controller (HTTPS web panel for Minecraft servers) in an Ubuntu PRoot, start at boot, LAN tuning. Also runs directly in Termux. Has its own docs and tests. |
 | `Minecraft Java Server` | `minecraft_android_server_hub.py` | Interactive Termux menu: install Paper/Vanilla/Fabric/Bukkit, set RAM, add Modrinth/CurseForge mods, remote access via playit or Pinggy. |
 | [`Nas on Android`](Nas%20on%20Android/README.md) | `cellhasher_android_nas_hub.py` | Multi-user WebDAV NAS ([hacdias/webdav](https://github.com/hacdias/webdav)) with optional Cloudflare quick tunnel and rsync/rclone sync. Staged updates with automatic rollback. |
-| `openclaw` | `openclaw_android_termux_installer.py` | OpenClaw in an Ubuntu `proot-distro` with Node.js 22, launched in a visible Termux session for onboarding. |
+| `openclaw` | `openclaw_android_termux_installer.py` | OpenClaw in an Ubuntu `proot-distro` with Node.js 24, launched in a visible Termux session for onboarding. |
 | `1-Template` | – | Reference copies of Cellhasher example scripts (stored as `.md`). Not maintained; use them as a starting point for new scripts. |
 
 ## Using a script with Cellhasher

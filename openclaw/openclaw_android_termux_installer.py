@@ -3,7 +3,7 @@
 OpenClaw Android Termux Installer for Cellhasher.
 
 Uses direct execution inside Termux via `run-as com.termux`, provisions an
-Ubuntu `proot-distro` environment, installs Node.js 22 there, applies the
+Ubuntu `proot-distro` environment, installs Node.js 24 there, applies the
 Android network-interface workaround from Ali Solanki's guide, and launches the
 OpenClaw onboarding flow inside Ubuntu.
 """
@@ -34,7 +34,7 @@ DEVICES = [device for device in os.environ.get("devices", "").split() if device]
 SCRIPT_META = {
     "id": "openclaw-android-termux-installer-v4",
     "name": "OpenClaw Android Termux Installer",
-    "description": "Installs Termux if needed, provisions Ubuntu via proot-distro, installs Node.js 22, and installs OpenClaw in Ubuntu.",
+    "description": "Installs Termux if needed, provisions Ubuntu via proot-distro, installs Node.js 24, and installs OpenClaw in Ubuntu.",
     "category": "AI",
     "type": "python",
     "version": "4.0.0",
@@ -230,9 +230,17 @@ apt update
 apt upgrade -y
 apt install -y curl git build-essential ca-certificates
 
-if ! command -v node >/dev/null 2>&1 || ! node -v | grep -q '^v22\.'; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+# OpenClaw's preinstall check requires Node >=24.16.0 <25 or >=26.1.0 (openclaw@2026.12.x).
+node_ok() {
+  node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit((a === 24 && b >= 16) || (a === 26 && b >= 1) || a > 26 ? 0 : 1)' 2>/dev/null
+}
+if ! command -v node >/dev/null 2>&1 || ! node_ok; then
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   apt install -y nodejs
+fi
+if ! node_ok; then
+  echo "OpenClaw needs Node.js >=24.16 (<25) or >=26.1; found $(node -v 2>&1)" >&2
+  exit 26
 fi
 
 npm install -g openclaw@latest
@@ -539,7 +547,7 @@ def main():
     print("Validated pieces on a real Android 13 Samsung device:")
     print(" - visible Termux package install on the phone")
     print(" - Ubuntu provisioning with proot-distro")
-    print(" - Node.js 22 and OpenClaw install inside Ubuntu")
+    print(" - Node.js 24 and OpenClaw install inside Ubuntu")
     print()
 
     if not DEVICES:

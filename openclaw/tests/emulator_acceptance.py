@@ -109,7 +109,7 @@ class Acceptance:
                              timeout=300).out
         self.record("openclaw is installed inside Ubuntu", re.search(r"^/usr/\S*openclaw$", out, re.M) is not None,
                     " | ".join(out.split())[:200])
-        self.record("Node.js 22 inside Ubuntu", re.search(r"^v22\.", out, re.M) is not None)
+        self.record("Node.js 24 (>=24.16) inside Ubuntu", re.search(r"^v24\.(1[6-9]|[2-9]\d)\.", out, re.M) is not None)
         self.record("network-interface workaround in place", "HIJACK" in out)
         Path(self.args.evidence).with_suffix(".install.log").write_text(
             self.adb("shell", "run-as", "com.termux", "cat", HOME + "/server/logs/openclaw-install.log").out,

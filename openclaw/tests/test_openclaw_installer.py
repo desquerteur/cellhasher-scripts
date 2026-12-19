@@ -20,6 +20,7 @@ spec.loader.exec_module(installer)
 
 GIT_BASH = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
 BASH = str(GIT_BASH) if sys.platform == "win32" and GIT_BASH.exists() else shutil.which("bash")
+NODE = shutil.which("node")
 APK = "termux-app_v1+apt-android-7-github-debug_universal.apk"
 URL = "https://github.com/termux/termux-app/releases/download/v1/" + APK
 
@@ -122,6 +123,26 @@ class SetupScriptTests(unittest.TestCase):
         self.assertNotEqual(guard, -1)
         self.assertNotIn("\nfi\n", script[guard:install])
         self.assertIn('"$PREFIX/bin/proot-distro" login ubuntu -- /bin/true', script)
+
+    def test_node_comes_from_the_24_line_and_is_gated_before_npm(self):
+        # openclaw@2026.12.x refuses Node 22 in its preinstall step (emulator run 4, #38).
+        script = installer.TERMUX_SETUP_SCRIPT
+        self.assertNotIn("setup_22.x", script)
+        self.assertIn("https://deb.nodesource.com/setup_24.x", script)
+        gate = script.index("if ! node_ok; then\n  echo \"OpenClaw needs Node.js")
+        self.assertLess(gate, script.index("npm install -g openclaw"))
+
+    @unittest.skipUnless(NODE, "node is not available")
+    def test_node_version_gate_matches_openclaw_engines(self):
+        script = installer.TERMUX_SETUP_SCRIPT
+        start = script.index("node -e '") + len("node -e '")
+        expr = script[start:script.index("' 2>/dev/null", start)]
+        cases = {"22.24.0": 1, "24.15.9": 1, "24.16.0": 0, "24.22.1": 0, "25.2.0": 1, "26.0.5": 1,
+                 "26.1.0": 0, "27.0.0": 0}
+        for version, expected in cases.items():
+            code = subprocess.run([NODE, "-e", expr.replace("process.versions.node", repr(version))],
+                                  check=False, capture_output=True, timeout=60).returncode
+            self.assertEqual(code, expected, version)
 
 
 FAKE_PROOT_DISTRO = r'''#!/bin/bash

@@ -2,7 +2,7 @@
 
 ## Offline (PC, no device)
 
-`python -B -m unittest discover -s openclaw/tests -p "test_*.py"` – 15 tests: launcher retry, lost input
+`python -B -m unittest discover -s openclaw/tests -p "test_*.py"` – 17 tests: launcher retry, lost input
 fails instead of waiting, store Termux types once and reports "not verifiable", setup failure is
 reported, Termux add-ons are not mistaken for Termux, the Termux APK needs its published SHA-256 and a
 tampered download is discarded, `proot-distro` is never started with Ubuntu's PATH, an existing Ubuntu
@@ -10,7 +10,8 @@ is detected through proot-distro, and the setup script passes `bash -n`. `SetupF
 setup script in bash (Git Bash on Windows) with stubbed `proot-distro`/`pkg`: working Ubuntu DNS is
 left alone, broken DNS is repaired before apt, unrepairable DNS fails with its own message before apt
 runs, and a failed apt step is reported by name (#37). The three #37 cases fail against the previous
-installer.
+installer. Node.js comes from NodeSource's 24.x line and a version gate matching OpenClaw's
+`engines` (>=24.16 <25 or >=26.1) runs before npm (#38).
 
 ## Emulator run 1 – 2026-12-19 (AVD nas-validate, Android 14, x86_64)
 
@@ -48,9 +49,19 @@ configuration) or fails by name, and reports a failed apt/npm step as such. Evid
 `evidence/openclaw-android/run3-20261219-1351`. The next run shows which resolver configuration the
 emulator had and whether Node.js 22, `openclaw` and hijack.js then land in Ubuntu.
 
+## Emulator run 4 – 2026-12-19 (same AVD, after #37)
+
+5/9. #37 is confirmed: Ubuntu's `/etc/resolv.conf` was an empty file, the installer logged it, wrote
+public name servers, and `apt` then installed everything. Node.js 22.24.0 landed in Ubuntu, but
+`npm install -g openclaw@latest` (openclaw@2026.12.16) stopped in its preinstall step: `this OpenClaw
+release requires Node >=24.16.0 <25 || >=26.1.0`. So `openclaw` and hijack.js were missing, and the
+status correctly said `failed:Ubuntu package setup failed (apt, Node.js or npm)`. Fixed in #38: the
+installer installs Node.js from the 24.x line and checks the version before npm. Evidence:
+`evidence/openclaw-android/run4-20261219-1441`. One more emulator run confirms `openclaw` and hijack.js.
+
 ## Needs a real phone
 
-- ARM64 Ubuntu rootfs and Node.js 22 under proot on a real device
+- ARM64 Ubuntu rootfs and Node.js 24 under proot on a real device
 - `openclaw onboard` with a real account, and `openclaw gateway` reachable over Wi-Fi
 - F-Droid/Play Termux (not inspectable from ADB: the launcher types once and reports "not verifiable")
 - vendor battery/background limits on a long-running gateway
