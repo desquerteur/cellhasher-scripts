@@ -136,6 +136,16 @@ it): **22/22 checks passed.**
 | Next update after that recovery | pass: 6.0.0 with the old password, no plain password left |
 | Real `rsync` push/pull with a newer file on each side | pass: push keeps the newer external file and copies the rest; pull brings the newer external file in and does not replace a newer NAS file |
 
+### Run 4 – forced linker exec (2026-12-18)
+
+Same acceptance harness, but with `TERMUX_EXEC__SYSTEM_LINKER_EXEC__MODE=force`,
+so every exec goes through Android's linker as on a store build of Termux.
+Fresh NAS. **26/26 checks passed.** The install log shows the hub detecting
+the linker refusal and downloading the Android build of webdav 6.0.0 (amd64);
+the installed binary's SHA-256 (`1756fa46…`) is the one inside the pinned
+`android-amd64-webdav.tar.gz` (`d54de206…`). Login required, roles as
+expected, only bcrypt hashes on disk, rerun keeps the passwords.
+
 ## Still not verified on real hardware
 
 - ARM64 / ARMv7 webdav builds (the checksums are pinned; the emulator is
@@ -148,8 +158,8 @@ it): **22/22 checks passed.**
   which refuses the static webdav binary (see run 3). Since 2026-12-18 the
   hub then switches to the `GOOS=android` build of webdav 6.0.0 from the
   release `webdav-android-v6.0.0` (pinned SHA-256, rebuild with
-  `tools/build_android_webdav.ps1`; offline-tested, emulator run with forced
-  linker exec pending). The GitHub build of Termux is what the host script
-  installs.
+  `tools/build_android_webdav.ps1`; emulator run 4 below). The GitHub build
+  of Termux is what the host script installs; a real Play/F-Droid Termux still
+  has to confirm the fallback.
 - Migration on a real phone (the emulator migrated a real webdav 5.18.1
   NAS; ARM builds and phones with years-old installs are untested).
