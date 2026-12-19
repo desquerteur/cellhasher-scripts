@@ -35,6 +35,11 @@ Not completed: the run stopped after the first start (the harness session ended)
   its own `bash -c` command line and so always saw a running server. Fixed with the `[j]ar` pattern;
   the next emulator run confirms the check itself.
 
+## Emulator run 3 – 2026-12-19 (same AVD, `--skip-host`)
+
+16/16 PASS, including "server stops on 'stop'" after the first install and after the reinstall, so the
+corrected stop check is confirmed. Reinstall again kept the world and `ops.json`.
+
 ## Needs a real phone
 
 - ARM64 OpenJDK 25 performance and memory with a real world loaded

@@ -22,6 +22,16 @@ Harness: `tests/emulator_acceptance.py`. 4/9 checks PASS:
   nothing was installed inside Ubuntu. Ubuntu itself installed fine. Fixed in #35; the next emulator
   run confirms the Ubuntu part (Node.js 22, `openclaw`, hijack.js).
 
+## Emulator run 2 – 2026-12-19 (same AVD, after #35)
+
+4/9 again, now for a different reason: the rerun found Ubuntu from run 1 but the installer did not.
+It decided "Ubuntu missing" by testing `$PREFIX/var/lib/proot-distro/installed-rootfs/ubuntu`, a
+4.x path; proot-distro 5.11 keeps containers elsewhere, so `proot-distro install ubuntu` ran again and
+stopped with "container 'ubuntu' already exists". Every rerun on proot-distro 5 failed this way, and the
+"already installed, just launch" path was unreachable. Fixed in #36: the installer asks proot-distro
+itself (`proot-distro login ubuntu -- /bin/true`) and reports a failed Ubuntu install by name. The
+Ubuntu part (Node.js 22, `openclaw`, hijack.js) still needs one emulator run.
+
 ## Needs a real phone
 
 - ARM64 Ubuntu rootfs and Node.js 22 under proot on a real device

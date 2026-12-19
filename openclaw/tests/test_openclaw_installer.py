@@ -112,6 +112,18 @@ class SetupScriptTests(unittest.TestCase):
             self.assertNotIn("PATH=/usr", before, line)
 
 
+    def test_existing_ubuntu_is_detected_by_proot_distro_not_by_a_rootfs_path(self):
+        # proot-distro 5 moved containers away from installed-rootfs/; a path check reinstalls
+        # over the existing container and the rerun dies with "container 'ubuntu' already exists".
+        script = installer.TERMUX_SETUP_SCRIPT
+        self.assertNotIn("installed-rootfs", script)
+        install = script.index("proot-distro install ubuntu")
+        guard = script.rfind("if ! ubuntu_installed; then", 0, install)
+        self.assertNotEqual(guard, -1)
+        self.assertNotIn("\nfi\n", script[guard:install])
+        self.assertIn('"$PREFIX/bin/proot-distro" login ubuntu -- /bin/true', script)
+
+
 @unittest.skipUnless(BASH, "bash is not available")
 class SyntaxTests(unittest.TestCase):
     def test_setup_script(self):

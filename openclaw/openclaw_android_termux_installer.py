@@ -66,7 +66,6 @@ set -euo pipefail
 export HOME=/data/user/0/com.termux/files/home
 export PREFIX=/data/user/0/com.termux/files/usr
 export PATH="$PREFIX/bin:/system/bin"
-UBUNTU_ROOTFS="$PREFIX/var/lib/proot-distro/installed-rootfs/ubuntu"
 UBUNTU_LOGIN=("$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- env -i HOME=/root USER=root LOGNAME=root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -lc)
 
 LOG_DIR="$HOME/server/logs"
@@ -112,9 +111,18 @@ echo "server start" >> "$HOME/server/logs/system.log"
 
 termux-wake-lock 2>&1 | tee -a "$LOG_FILE" || true
 
-if [ ! -d "$UBUNTU_ROOTFS" ]; then
+# Ask proot-distro itself instead of testing a rootfs path: proot-distro 5 keeps containers in a
+# different directory than 4.x, and a stale path check reinstalls over an existing container.
+ubuntu_installed() {
+  "$PREFIX/bin/proot-distro" login ubuntu -- /bin/true >/dev/null 2>&1
+}
+
+if ! ubuntu_installed; then
   log "[INFO] Installing Ubuntu in proot-distro"
-  proot-distro install ubuntu 2>&1 | tee -a "$LOG_FILE"
+  if ! proot-distro install ubuntu 2>&1 | tee -a "$LOG_FILE"; then
+    fail "proot-distro could not install Ubuntu" 21
+  fi
+  ubuntu_installed || fail "Ubuntu was installed but does not start" 21
 else
   log "[INFO] Ubuntu proot-distro already present"
 fi
@@ -176,7 +184,7 @@ exec "$PREFIX/bin/proot-distro" login ubuntu --shared-tmp -- env -i HOME=/root U
 EOF
 chmod 755 "$HOME/server/bin/start_openclaw.sh"
 
-if [ -d "$UBUNTU_ROOTFS" ] && ubuntu_has_openclaw; then
+if ubuntu_has_openclaw; then
   log "[INFO] Ubuntu and Ubuntu-installed OpenClaw already present"
   echo "success" > "$STATUS_FILE"
   log "[INFO] Launching OpenClaw inside Ubuntu"
