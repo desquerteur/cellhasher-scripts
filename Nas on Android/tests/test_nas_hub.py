@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -60,11 +61,24 @@ load_runtime; DUFS_VERSION="$WEBDAV_VERSION"
 class HubShellTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self._remove_tmp)
         body = hub.TERMUX_HUB_SCRIPT.rstrip()
         self.assertTrue(body.endswith("\nmain_menu"))
         (Path(self.tmp.name) / "home").mkdir()
         (Path(self.tmp.name) / "lib.sh").write_text(body[: -len("main_menu")], encoding="utf-8", newline="\n")
+
+    def _remove_tmp(self):
+        # On Windows a killed MSYS process can hold its inherited handles for up to a second
+        # after kill returns (its own `sleep 1` child exits only then), so removing the temp
+        # dir right away fails with WinError 32 (seen 2026-12-19 and 2026-12-20). Retry briefly;
+        # a handle still open after 10 s is a real leak and fails the test.
+        for _ in range(50):
+            try:
+                self.tmp.cleanup()
+                return
+            except PermissionError:
+                time.sleep(0.2)
+        self.tmp.cleanup()
 
     def run_hub(self, code, stdin=""):
         script = 'export HOME="$PWD/home"\n. ./lib.sh\n' + STUBS + code
@@ -350,9 +364,9 @@ load_runtime; [ "$ADMIN_HASH" = "$(hash_password my-farm-pw)" ] && echo LOGIN-KE
 
     def test_update_of_another_session_is_left_alone(self):
         out = self.run_hub(self.UPDATE + '''
-bash -c 'while :; do sleep 1; done' & other=$!
+bash -c 'while :; do sleep 1; done' </dev/null >/dev/null 2>&1 & other=$!
 mkdir -p "$UPDATE_DIR"; echo "$other $(process_start "$other")" > "$UPDATE_DIR/owner"
-update; [ -f "$UPDATE_DIR/owner" ] && echo UNTOUCHED; kill "$other"; stop_nas''')
+update; [ -f "$UPDATE_DIR/owner" ] && echo UNTOUCHED; kill "$other"; wait "$other" 2>/dev/null; stop_nas''')
         self.assertIn("another Termux session", out)
         self.assertIn("update-rc=1", out)
         self.assertIn("UNTOUCHED", out)
